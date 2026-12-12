@@ -43,25 +43,27 @@ impl Taps {
     /// Почему касание не засчитано, видно в журнале с `--debug`.
     pub(super) fn shift_released(&mut self, ts: f64, cfg: &Config) -> bool {
         match self.shift_press.take() {
-            Some(pressed) if ts - pressed <= cfg.tap_max_hold => match self.first_tap {
-                Some(first) if pressed - first <= cfg.double_tap => {
-                    self.first_tap = None;
-                    true
+            Some(pressed) if (0.0..=cfg.tap_max_hold).contains(&(ts - pressed)) => {
+                match self.first_tap {
+                    Some(first) if (0.0..=cfg.double_tap).contains(&(pressed - first)) => {
+                        self.first_tap = None;
+                        true
+                    }
+                    Some(first) => {
+                        debug!(
+                            "⇧⇧ не засчитан: пауза между касаниями {} мс, а double_tap_ms = {}",
+                            ms(pressed - first),
+                            ms(cfg.double_tap)
+                        );
+                        self.first_tap = Some(ts);
+                        false
+                    }
+                    None => {
+                        self.first_tap = Some(ts);
+                        false
+                    }
                 }
-                Some(first) => {
-                    debug!(
-                        "⇧⇧ не засчитан: пауза между касаниями {} мс, а double_tap_ms = {}",
-                        ms(pressed - first),
-                        ms(cfg.double_tap)
-                    );
-                    self.first_tap = Some(ts);
-                    false
-                }
-                None => {
-                    self.first_tap = Some(ts);
-                    false
-                }
-            },
+            }
             Some(pressed) => {
                 debug!(
                     "⇧⇧ не засчитан: Shift держали {} мс, а tap_max_hold_ms = {}",
@@ -86,6 +88,43 @@ impl Taps {
 }
 
 /// Секунды — в целые миллисекунды для журнала.
-fn ms(seconds: f64) -> u64 {
-    (seconds * 1000.0).round() as u64
+fn ms(seconds: f64) -> i64 {
+    (seconds * 1000.0).round() as i64
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn tap(taps: &mut Taps, cfg: &Config, pressed: f64, released: f64) -> bool {
+        taps.pressed(KeyCode::KEY_LEFTSHIFT, true, pressed);
+        taps.shift_released(released, cfg)
+    }
+
+    #[test]
+    fn negative_gap_starts_a_new_pair() {
+        let mut taps = Taps::default();
+        let cfg = Config::default();
+        assert!(!tap(&mut taps, &cfg, 20.0, 20.05));
+        assert!(!tap(&mut taps, &cfg, 10.05, 10.10));
+        assert!(tap(&mut taps, &cfg, 10.15, 10.20));
+    }
+
+    #[test]
+    fn negative_hold_clears_the_pair() {
+        let mut taps = Taps::default();
+        let cfg = Config::default();
+        assert!(!tap(&mut taps, &cfg, 10.0, 10.05));
+        assert!(!tap(&mut taps, &cfg, 10.10, 0.0));
+        assert!(!tap(&mut taps, &cfg, 0.05, 0.10));
+        assert!(tap(&mut taps, &cfg, 0.15, 0.20));
+    }
+
+    #[test]
+    fn zero_hold_and_gap_are_allowed() {
+        let mut taps = Taps::default();
+        let cfg = Config::default();
+        assert!(!tap(&mut taps, &cfg, 0.0, 0.0));
+        assert!(tap(&mut taps, &cfg, 0.0, 0.0));
+    }
 }

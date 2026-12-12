@@ -3,7 +3,7 @@
 //! интерфейсы; реализации — `daemon/uinput.rs`, `backend/`, `selection/` и
 //! `daemon/mod.rs`.
 
-use anyhow::Result;
+use anyhow::{Result, bail};
 use evdev::KeyCode;
 
 use crate::config::Config;
@@ -39,6 +39,32 @@ pub trait Backend {
 /// Выделенный текст и вставка.
 pub trait Selection {
     fn read_primary(&mut self) -> Option<String>;
+
+    /// Прочитать выделение для исправления. Второе поле `true` означает,
+    /// что результат можно скопировать в буфер обмена без замены в приложении.
+    /// `allow_copy` разрешает запросить выделение сочетанием копирования.
+    fn read_for_fix(
+        &mut self,
+        _keys: &mut dyn Keys,
+        primary_valid: bool,
+        _allow_copy: bool,
+    ) -> Result<Option<(String, bool)>> {
+        Ok(primary_valid
+            .then(|| self.read_primary())
+            .flatten()
+            .map(|text| (text, false)))
+    }
+
+    /// Поместить преобразованный текст в буфер обмена.
+    fn copy_result(&mut self, _text: &str) -> Result<()> {
+        bail!("источник выделения не умеет писать в буфер обмена")
+    }
+
+    /// Проверить, что после чтения выделения фокус остался в том же окне.
+    fn check_focus(&self) -> Result<()> {
+        Ok(())
+    }
+
     fn paste(&mut self, text: &str, keys: &mut dyn Keys) -> Result<()>;
 }
 

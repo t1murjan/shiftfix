@@ -421,13 +421,12 @@ fn save_refuses_broken_file() {
     ] {
         let (dir, path) = temp(tag);
         fs::write(&path, bytes).unwrap();
-        assert_eq!(file::tmp_path(&path), dir.join("config.toml.tmp"));
         let err = ThemeSettings::default().save(&path).unwrap_err();
         assert!(format!("{err:#}").contains(reason), "{tag}: {err:#}");
         let err = Settings::default().save(&path).unwrap_err();
         assert!(format!("{err:#}").contains(reason), "{tag}: {err:#}");
         assert_eq!(fs::read(&path).unwrap(), bytes, "{tag}");
-        assert!(!file::tmp_path(&path).exists(), "{tag}");
+        assert_eq!(fs::read_dir(&*dir).unwrap().count(), 1, "{tag}");
         assert!(ThemeSettings::load(&path).is_err(), "{tag}");
         assert!(ThemeSettings::has_mode(&path).is_err(), "{tag}");
         assert!(Settings::load(&path).is_err(), "{tag}");
@@ -604,4 +603,53 @@ fn enum_names_round_trip() {
     }
     assert_eq!(ThemeMode::parse("Dark"), None);
     assert_eq!(BackendKind::parse("windows"), None);
+}
+
+#[test]
+fn settings_save_changes_keeps_device_table_formatting() {
+    let text = r#"# мои роли
+[devices] # устройства ввода
+# внешний тачпад
+'3:4 Pad'  =  'touchpad' # оставить как есть
+
+# мышь
+'1:2 Mouse'  =  "ignore" # уточнить роль
+"5:6 Old" = "ignore"
+
+[theme]
+mode = "dark"
+"#;
+    let (_dir, path) = write("device-role-format", text);
+    let base = Settings::load(&path).unwrap();
+    let mut roles = base.clone();
+    roles.devices.insert("1:2 Mouse".into(), "mouse".into());
+    roles.devices.remove("5:6 Old");
+    roles.devices.insert("7:8 New".into(), "keyboard".into());
+
+    roles.save_changes(&base, &path).unwrap();
+
+    assert_eq!(
+        fs::read_to_string(&path).unwrap(),
+        text.replace("\"ignore\" # уточнить роль", "\"mouse\" # уточнить роль")
+            .replace("\"5:6 Old\" = \"ignore\"", "\"7:8 New\" = \"keyboard\"")
+    );
+    assert_eq!(Settings::load(&path).unwrap(), roles);
+}
+
+#[test]
+fn settings_save_changes_keeps_device_inline_table() {
+    let text = "devices  = { 'Pad'  = 'touchpad', Old = \"ignore\" } # мои роли\n";
+    let (_dir, path) = write("device-role-inline", text);
+    let base = Settings::load(&path).unwrap();
+    let mut roles = base.clone();
+    roles.devices.remove("Old");
+    roles.devices.insert("New".into(), "mouse".into());
+
+    roles.save_changes(&base, &path).unwrap();
+
+    assert_eq!(
+        fs::read_to_string(&path).unwrap(),
+        text.replace("Old = \"ignore\"", "New = \"mouse\"")
+    );
+    assert_eq!(Settings::load(&path).unwrap(), roles);
 }

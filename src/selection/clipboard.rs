@@ -8,7 +8,7 @@
 use std::thread;
 use std::time::{Duration, Instant};
 
-use anyhow::Result;
+use anyhow::{Context, Result, ensure};
 use evdev::KeyCode;
 use log::{debug, warn};
 
@@ -78,12 +78,95 @@ fn restore_plan(types: &[String], gnome: bool) -> Restore {
 pub(super) trait Clipboard {
     /// Тип, в котором кладётся вставляемый текст.
     const TEXT: &str;
-    /// Типы содержимого; `None` — буфер обмена пуст.
+    /// Типы содержимого. Пустой список подтверждает пустой буфер, `None` —
+    /// состояние буфера неизвестно.
     fn types(&self) -> Option<Vec<String>>;
     fn read(&self, mime: &str) -> Option<Vec<u8>>;
     fn copy(&self, data: &[u8], mime: &str) -> Result<()>;
     /// Очистить после вставки (буфер был пуст или в нём был пароль).
     fn clear(&self) -> Result<()>;
+}
+
+/// Скопировать выделение штатным сочетанием приложения и вернуть прежний буфер.
+pub(super) fn copy_selection<C: Clipboard>(
+    clip: &C,
+    keys: &mut dyn Keys,
+    shortcut: &[KeyCode],
+) -> Result<Option<String>> {
+    let Some((restore, original)) = read_copyable_text(clip) else {
+        return Ok(None);
+    };
+
+    keys.combo(shortcut)?;
+    let deadline = Instant::now() + Duration::from_millis(350);
+    while Instant::now() < deadline {
+        if let Some((_, copied)) = read_copyable_text(clip)
+            && !copied.is_empty()
+            && copied != original
+        {
+            let data = original.as_bytes();
+            restore_clipboard(clip, &restore, data)
+                .context("не удалось вернуть прежний буфер обмена")?;
+            // Следующая вставка должна сохранить исходный буфер, а не только что
+            // скопированное выделение. wl-copy и xclip публикуют данные асинхронно.
+            ensure!(
+                wait_until(|| match &restore {
+                    Restore::Clear => {
+                        clip.types().is_some_and(|types| types.is_empty())
+                            || clip.read(C::TEXT).is_some_and(|data| data.is_empty())
+                    }
+                    Restore::Type(mime) => clip.read(mime).as_deref() == Some(data),
+                }),
+                "прежний буфер обмена не вернулся вовремя"
+            );
+            return Ok(Some(copied));
+        }
+        thread::sleep(
+            Duration::from_millis(20).min(deadline.saturating_duration_since(Instant::now())),
+        );
+    }
+    Ok(None)
+}
+
+/// Запомнить формат и данные, только если буфер можно безопасно восстановить.
+fn read_copyable_text<C: Clipboard>(clip: &C) -> Option<(Restore, String)> {
+    let types = clip.types()?;
+    if types.iter().any(|mime| {
+        mime.eq_ignore_ascii_case(SECRET)
+            || FILE_MARKERS
+                .iter()
+                .any(|marker| mime.eq_ignore_ascii_case(marker))
+    }) {
+        return None;
+    }
+    let plan = restore_plan(&types, false);
+    let data = match &plan {
+        Restore::Clear => String::new(),
+        Restore::Type(mime)
+            if TEXT_TYPES
+                .iter()
+                .any(|text| mime.eq_ignore_ascii_case(text)) =>
+        {
+            String::from_utf8(clip.read(mime)?).ok()?
+        }
+        Restore::Type(_) => return None,
+    };
+    Some((plan, data))
+}
+
+/// Положить исправленный текст в буфер обмена и дождаться его готовности.
+pub(super) fn copy_result<C: Clipboard>(clip: &C, text: &str) -> Result<()> {
+    let data = text.as_bytes();
+    clip.copy(data, C::TEXT)?;
+    wait_for_text(clip, data)
+}
+
+fn wait_for_text<C: Clipboard>(clip: &C, data: &[u8]) -> Result<()> {
+    ensure!(
+        wait_until(|| clip.read(C::TEXT).as_deref() == Some(data)),
+        "буфер обмена не обновился вовремя"
+    );
+    Ok(())
 }
 
 /// Как вставлять: настройки из конфига.
@@ -118,28 +201,33 @@ impl Paste {
                 Restore::Clear => (Restore::Clear, Vec::new()),
             }
         });
-        clip.copy(text.as_bytes(), C::TEXT)?;
-        if !wait_until(|| clip.read(C::TEXT), text.as_bytes()) {
-            warn!("буфер обмена не обновился вовремя, вставляю всё равно");
-        }
-        // Буфер возвращается, даже если нажатие не прошло.
-        let pasted = keys.combo(&self.keys);
-        // Приложение забирает данные асинхронно — не подменять буфер раньше времени.
-        thread::sleep(self.restore_delay);
-        let restored = match saved {
-            Some((Restore::Type(mime), data)) => clip.copy(&data, &mime),
-            Some((Restore::Clear, _)) => {
-                debug!("буфер обмена очищен (был пуст или в нём был пароль)");
-                clip.clear()
-            }
-            None => Ok(()),
-        };
-        // Текст уже вставлен — это не ошибка вставки: движок должен
-        // переключить раскладку и запомнить исправление.
-        if let Err(err) = restored {
+        let data = text.as_bytes();
+        clip.copy(data, C::TEXT)?;
+        let pasted = wait_for_text(clip, data).and_then(|()| {
+            let pasted = keys.combo(&self.keys);
+            // Приложение забирает данные асинхронно.
+            thread::sleep(self.restore_delay);
+            pasted
+        });
+        // Вернуть буфер даже при ошибке нажатия, пока в нём ещё наш текст.
+        // Ошибка возврата не отменяет уже выполненную вставку.
+        if let Some((plan, original)) = saved
+            && clip.read(C::TEXT).as_deref() == Some(data)
+            && let Err(err) = restore_clipboard(clip, &plan, &original)
+        {
             warn!("прежний буфер обмена не вернулся: {err:#}");
         }
         pasted
+    }
+}
+
+fn restore_clipboard<C: Clipboard>(clip: &C, plan: &Restore, data: &[u8]) -> Result<()> {
+    match plan {
+        Restore::Clear => {
+            debug!("возвращаю пустой буфер обмена");
+            clip.clear()
+        }
+        Restore::Type(mime) => clip.copy(data, mime),
     }
 }
 
@@ -147,12 +235,12 @@ fn is_gnome() -> bool {
     env::desktop().contains("gnome")
 }
 
-/// Подождать, пока буфер обмена действительно получит `data`: копирующая
+/// Подождать, пока буфер обмена действительно обновится: копирующая
 /// программа уходит в фон раньше, чем композитор объявит новое содержимое.
-fn wait_until(read: impl Fn() -> Option<Vec<u8>>, data: &[u8]) -> bool {
+fn wait_until(ready: impl Fn() -> bool) -> bool {
     let deadline = Instant::now() + Duration::from_millis(500);
     while Instant::now() < deadline {
-        if read().is_some_and(|got| got == data) {
+        if ready() {
             return true;
         }
         thread::sleep(Duration::from_millis(20));
@@ -209,10 +297,125 @@ pub(super) mod testing {
 
 #[cfg(test)]
 mod tests {
+    use std::cell::{Cell, RefCell};
+
     use super::*;
+    use crate::keys::Stroke;
+
+    const COPY_SHORTCUT: [KeyCode; 2] = [KeyCode::KEY_LEFTCTRL, KeyCode::KEY_C];
+    const PASTE_SHORTCUT: [KeyCode; 2] = [KeyCode::KEY_LEFTCTRL, KeyCode::KEY_V];
+
+    struct Contents {
+        types: Option<Vec<String>>,
+        data: Option<Vec<u8>>,
+    }
+
+    struct FakeClipboard {
+        contents: RefCell<Contents>,
+        writes: RefCell<Vec<(String, Vec<u8>)>>,
+        clears: Cell<usize>,
+        publish_writes: bool,
+        delay_next_write: Cell<bool>,
+        pending: RefCell<Option<(String, Vec<u8>)>>,
+    }
+
+    impl FakeClipboard {
+        fn new(mimes: Option<&[&str]>, text: Option<&str>) -> Self {
+            Self {
+                contents: RefCell::new(Contents {
+                    types: mimes.map(types),
+                    data: text.map(|text| text.as_bytes().to_vec()),
+                }),
+                writes: RefCell::default(),
+                clears: Cell::default(),
+                publish_writes: true,
+                delay_next_write: Cell::default(),
+                pending: RefCell::default(),
+            }
+        }
+
+        fn publish(&self, mime: &str, data: &[u8]) {
+            *self.contents.borrow_mut() = Contents {
+                types: Some(types(&[mime])),
+                data: Some(data.to_vec()),
+            };
+        }
+    }
+
+    impl Clipboard for FakeClipboard {
+        const TEXT: &str = UTF8;
+
+        fn types(&self) -> Option<Vec<String>> {
+            self.contents.borrow().types.clone()
+        }
+
+        fn read(&self, mime: &str) -> Option<Vec<u8>> {
+            let data = {
+                let contents = self.contents.borrow();
+                contents
+                    .types
+                    .as_ref()
+                    .filter(|types| types.iter().any(|t| t == mime))
+                    .and(contents.data.clone())
+            };
+            if let Some((mime, data)) = self.pending.borrow_mut().take() {
+                self.publish(&mime, &data);
+            }
+            data
+        }
+
+        fn copy(&self, data: &[u8], mime: &str) -> Result<()> {
+            self.writes.borrow_mut().push((mime.into(), data.to_vec()));
+            if self.publish_writes {
+                if self.delay_next_write.replace(false) {
+                    *self.pending.borrow_mut() = Some((mime.into(), data.to_vec()));
+                } else {
+                    self.publish(mime, data);
+                }
+            }
+            Ok(())
+        }
+
+        fn clear(&self) -> Result<()> {
+            self.clears.set(self.clears.get() + 1);
+            *self.contents.borrow_mut() = Contents {
+                types: Some(Vec::new()),
+                data: None,
+            };
+            Ok(())
+        }
+    }
+
+    struct ShortcutKeys<F>([KeyCode; 2], F);
+
+    impl<F: FnMut() -> Result<()>> Keys for ShortcutKeys<F> {
+        fn backspace(&mut self, _: usize) -> Result<()> {
+            unreachable!()
+        }
+
+        fn type_strokes(&mut self, _: &[Stroke]) -> Result<()> {
+            unreachable!()
+        }
+
+        fn combo(&mut self, keys: &[KeyCode]) -> Result<()> {
+            assert_eq!(keys, self.0);
+            (self.1)()
+        }
+
+        fn chord(&mut self, _: &[KeyCode], _: KeyCode, _: usize) -> Result<()> {
+            unreachable!()
+        }
+    }
 
     fn types(list: &[&str]) -> Vec<String> {
         list.iter().map(|s| s.to_string()).collect()
+    }
+
+    fn paste() -> Paste {
+        Paste::new(&Config {
+            paste_restore: Duration::ZERO,
+            ..Config::default()
+        })
     }
 
     #[test]
@@ -252,5 +455,147 @@ mod tests {
         );
         assert_eq!(restore_plan(&types(&["TARGETS"]), false), Restore::Clear);
         assert_eq!(restore_plan(&[], false), Restore::Clear);
+    }
+
+    #[test]
+    fn copy_selection_reads_changed_text_then_restores_original_format() {
+        let clip = FakeClipboard::new(Some(&["UTF8_STRING"]), Some("оригинал"));
+        let mut keys = ShortcutKeys(COPY_SHORTCUT, || {
+            clip.publish(UTF8, b"Ghbdtn");
+            Ok(())
+        });
+
+        let text = copy_selection(&clip, &mut keys, &COPY_SHORTCUT).unwrap();
+        assert_eq!(text.as_deref(), Some("Ghbdtn"));
+        assert_eq!(
+            &*clip.writes.borrow(),
+            &[("UTF8_STRING".into(), "оригинал".as_bytes().to_vec())]
+        );
+        assert_eq!(clip.clears.get(), 0);
+    }
+
+    #[test]
+    fn copy_selection_restores_an_empty_clipboard() {
+        let clip = FakeClipboard::new(Some(&[]), None);
+        let mut keys = ShortcutKeys(COPY_SHORTCUT, || {
+            clip.publish(UTF8, b"Ghbdtn");
+            Ok(())
+        });
+
+        let text = copy_selection(&clip, &mut keys, &COPY_SHORTCUT).unwrap();
+        assert_eq!(text.as_deref(), Some("Ghbdtn"));
+        assert_eq!(clip.clears.get(), 1);
+        assert!(clip.writes.borrow().is_empty());
+    }
+
+    #[test]
+    fn copy_selection_ignores_unchanged_text_even_with_a_new_format() {
+        let clip = FakeClipboard::new(Some(&["UTF8_STRING"]), Some("original"));
+        let mut keys = ShortcutKeys(COPY_SHORTCUT, || {
+            clip.publish(UTF8, b"original");
+            Ok(())
+        });
+
+        let text = copy_selection(&clip, &mut keys, &COPY_SHORTCUT).unwrap();
+        assert_eq!(text, None);
+        assert_eq!(clip.types(), Some(types(&[UTF8])));
+        assert!(clip.writes.borrow().is_empty());
+        assert_eq!(clip.clears.get(), 0);
+    }
+
+    #[test]
+    fn copy_selection_leaves_protected_or_unreadable_data_alone() {
+        for (mimes, text) in [
+            (
+                Some(&[UTF8, "X-KDE-PasswordManagerHint"][..]),
+                Some("secret"),
+            ),
+            (Some(&[UTF8, "x-special/gnome-copied-files"]), Some("files")),
+            (Some(&["image/png"]), Some("image")),
+            (Some(&[UTF8]), None),
+            (None, None),
+        ] {
+            let clip = FakeClipboard::new(mimes, text);
+            let mut keys = ShortcutKeys(COPY_SHORTCUT, || {
+                panic!("сочетание не должно быть нажато: {mimes:?}")
+            });
+            assert_eq!(
+                copy_selection(&clip, &mut keys, &COPY_SHORTCUT).unwrap(),
+                None
+            );
+            assert!(clip.writes.borrow().is_empty());
+            assert_eq!(clip.clears.get(), 0);
+        }
+    }
+
+    #[test]
+    fn copy_selection_leaves_an_unrelated_change_after_shortcut_error() {
+        let clip = FakeClipboard::new(Some(&[UTF8]), Some("original"));
+        let mut keys = ShortcutKeys(COPY_SHORTCUT, || {
+            clip.publish(UTF8, b"unrelated");
+            anyhow::bail!("окно сменилось")
+        });
+
+        let error = copy_selection(&clip, &mut keys, &COPY_SHORTCUT).unwrap_err();
+        assert!(error.to_string().contains("окно сменилось"));
+        assert_eq!(clip.read(UTF8).as_deref(), Some(b"unrelated".as_slice()));
+        assert!(clip.writes.borrow().is_empty());
+    }
+
+    #[test]
+    fn copy_selection_waits_for_restoration_before_paste_saves_clipboard() {
+        let clip = FakeClipboard::new(Some(&[UTF8]), Some("original"));
+        let mut copy_keys = ShortcutKeys(COPY_SHORTCUT, || {
+            clip.publish(UTF8, b"Ghbdtn");
+            clip.delay_next_write.set(true);
+            Ok(())
+        });
+        let mut paste_keys = ShortcutKeys(PASTE_SHORTCUT, || {
+            assert_eq!(clip.read(UTF8).unwrap(), "Привет".as_bytes());
+            Ok(())
+        });
+
+        let copied = copy_selection(&clip, &mut copy_keys, &COPY_SHORTCUT).unwrap();
+        assert_eq!(copied.as_deref(), Some("Ghbdtn"));
+        paste().run(&clip, "Привет", &mut paste_keys).unwrap();
+        assert_eq!(clip.read(UTF8).unwrap(), b"original");
+    }
+
+    #[test]
+    fn copy_result_requires_readable_clipboard() {
+        let mut clip = FakeClipboard::new(Some(&[UTF8]), Some("original"));
+        copy_result(&clip, "готово").unwrap();
+        assert_eq!(clip.read(UTF8).unwrap(), "готово".as_bytes());
+
+        clip.publish_writes = false;
+        let error = copy_result(&clip, "другой текст").unwrap_err();
+        assert!(error.to_string().contains("не обновился вовремя"));
+        assert_eq!(clip.read(UTF8).unwrap(), "готово".as_bytes());
+    }
+
+    #[test]
+    fn paste_does_not_press_shortcut_when_clipboard_is_not_ready() {
+        let mut clip = FakeClipboard::new(Some(&[UTF8]), Some("original"));
+        clip.publish_writes = false;
+        let mut keys = ShortcutKeys(PASTE_SHORTCUT, || panic!("текст ещё не готов"));
+
+        let error = paste().run(&clip, "Привет", &mut keys).unwrap_err();
+        assert!(error.to_string().contains("не обновился вовремя"));
+        assert_eq!(clip.read(UTF8).unwrap(), b"original");
+        assert_eq!(clip.writes.borrow().len(), 1);
+    }
+
+    #[test]
+    fn paste_does_not_overwrite_a_new_clipboard_value() {
+        let clip = FakeClipboard::new(Some(&[UTF8]), Some("original"));
+        let mut keys = ShortcutKeys(PASTE_SHORTCUT, || {
+            assert_eq!(clip.read(UTF8).unwrap(), "Привет".as_bytes());
+            clip.publish(UTF8, b"unrelated");
+            Ok(())
+        });
+
+        paste().run(&clip, "Привет", &mut keys).unwrap();
+        assert_eq!(clip.read(UTF8).unwrap(), b"unrelated");
+        assert_eq!(clip.writes.borrow().len(), 1);
     }
 }

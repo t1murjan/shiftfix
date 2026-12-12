@@ -10,6 +10,7 @@
 //! может стартовать раньше сеанса или пережить его перезапуск.
 
 mod clipboard;
+mod compat;
 pub(crate) mod wayland;
 pub mod x11;
 
@@ -23,7 +24,8 @@ use anyhow::{Context, Result, bail};
 use crate::config::Config;
 use crate::engine::{Keys, Selection};
 use crate::sys::wayland as compositor;
-use crate::sys::{env, paths};
+use crate::sys::{env, paths, proc};
+use compat::{ActiveWindow, GuardedKeys, Terminal};
 use wayland::WlClipboard;
 use x11::XClipboard;
 
@@ -63,26 +65,134 @@ impl Active {
     }
 }
 
-/// Чтение и вставка через тот источник, за которым сейчас следим.
+/// Чтение PRIMARY и резервное чтение через обычный буфер обмена.
 pub(crate) struct AutoSelection {
     active: Active,
     wayland: WlClipboard,
     x11: XClipboard,
+    target: Option<FixTarget>,
+    notify: bool,
 }
 
-impl Selection for AutoSelection {
-    fn read_primary(&mut self) -> Option<String> {
-        match self.active.get() {
+struct FixTarget {
+    source: Source,
+    window: Option<ActiveWindow>,
+}
+
+impl AutoSelection {
+    fn primary(&mut self, source: Source) -> Option<String> {
+        match source {
             Source::Wayland => self.wayland.read_primary(),
             Source::X11 => self.x11.read_primary(),
             Source::None => None,
         }
     }
 
+    fn read_with_focus(
+        &mut self,
+        keys: &mut dyn Keys,
+        primary_valid: bool,
+        allow_copy: bool,
+        window: Option<ActiveWindow>,
+    ) -> Result<Option<(String, bool)>> {
+        let mut source = self.active.get();
+        let terminal = window.as_ref().and_then(|window| window.terminal);
+        let mut text = primary_valid
+            .then(|| self.primary(source))
+            .flatten()
+            .filter(|text| !text.is_empty());
+
+        if text.is_none()
+            && allow_copy
+            && let Some(shortcut) = compat::copy_shortcut(terminal)
+        {
+            if source == Source::None {
+                source = choose_clipboard(&Facts::gather());
+            }
+            if let Some(window) = &window {
+                window.check()?;
+            }
+            let mut keys = GuardedKeys {
+                keys,
+                window: window.as_ref(),
+            };
+            text = match source {
+                Source::Wayland => clipboard::copy_selection(&self.wayland, &mut keys, shortcut)?,
+                Source::X11 => clipboard::copy_selection(&self.x11, &mut keys, shortcut)?,
+                Source::None => None,
+            };
+        }
+
+        let Some(text) = text else { return Ok(None) };
+        self.target = Some(FixTarget { source, window });
+        Ok(Some((text, terminal.is_some())))
+    }
+
+    fn result_source(&self) -> Source {
+        self.target
+            .as_ref()
+            .map_or_else(|| self.active.get(), |target| target.source)
+    }
+
+    fn focused_window(&self) -> Option<&ActiveWindow> {
+        self.target
+            .as_ref()
+            .and_then(|target| target.window.as_ref())
+    }
+}
+
+impl Selection for AutoSelection {
+    fn read_primary(&mut self) -> Option<String> {
+        self.primary(self.active.get())
+    }
+
+    fn read_for_fix(
+        &mut self,
+        keys: &mut dyn Keys,
+        primary_valid: bool,
+        allow_copy: bool,
+    ) -> Result<Option<(String, bool)>> {
+        self.target = None;
+        if !primary_valid && !allow_copy {
+            return Ok(None);
+        }
+        self.read_with_focus(keys, primary_valid, allow_copy, ActiveWindow::current())
+    }
+
+    fn check_focus(&self) -> Result<()> {
+        self.focused_window().map_or(Ok(()), ActiveWindow::check)
+    }
+
+    fn copy_result(&mut self, text: &str) -> Result<()> {
+        self.check_focus()?;
+        match self.result_source() {
+            Source::Wayland => clipboard::copy_result(&self.wayland, text)?,
+            Source::X11 => clipboard::copy_result(&self.x11, text)?,
+            Source::None => bail!("буфер обмена сейчас недоступен"),
+        }
+        if self.notify {
+            let message = match self.focused_window().and_then(|window| window.terminal) {
+                Some(Terminal::Standard) => {
+                    "Исправленный текст в буфере обмена. Вставьте через Ctrl+Shift+V"
+                }
+                _ => "Исправленный текст в буфере обмена",
+            };
+            proc::notify(message, &[]);
+        }
+        Ok(())
+    }
+
     fn paste(&mut self, text: &str, keys: &mut dyn Keys) -> Result<()> {
-        match self.active.get() {
-            Source::Wayland => self.wayland.paste(text, keys),
-            Source::X11 => self.x11.paste(text, keys),
+        self.check_focus()?;
+        let source = self.result_source();
+        let window = self
+            .target
+            .as_ref()
+            .and_then(|target| target.window.as_ref());
+        let mut keys = GuardedKeys { keys, window };
+        match source {
+            Source::Wayland => self.wayland.paste(text, &mut keys),
+            Source::X11 => self.x11.paste(text, &mut keys),
             Source::None => bail!("выделение сейчас недоступно"),
         }
     }
@@ -95,6 +205,8 @@ pub(crate) fn make(cfg: &Config, active: &Active) -> Option<Box<dyn Selection>> 
             active: active.clone(),
             wayland: WlClipboard::new(cfg, "wl-paste", "wl-copy"),
             x11: XClipboard::new(cfg, "xclip"),
+            target: None,
+            notify: cfg.notify,
         }) as Box<dyn Selection>
     })
 }
@@ -169,6 +281,16 @@ fn choose(f: &Facts) -> Choice {
         (true, true) => Choice::X11,
         (true, false) => Choice::Wait("не установлен xclip".into(), 30),
         (false, _) => Choice::Wait("нет графического сеанса".into(), 5),
+    }
+}
+
+fn choose_clipboard(f: &Facts) -> Source {
+    match choose(f) {
+        Choice::Wayland => Source::Wayland,
+        Choice::X11 => Source::X11,
+        Choice::Wait(_, _) if f.x11 && f.xclip => Source::X11,
+        Choice::Wait(_, _) if f.wayland && f.wl_clipboard => Source::Wayland,
+        Choice::Wait(_, _) => Source::None,
     }
 }
 
@@ -254,7 +376,184 @@ fn run(send: &dyn Fn(Event) -> bool, active: &Active, stop: &AtomicBool) {
 
 #[cfg(test)]
 mod tests {
+    use std::fs;
+    use std::path::Path;
+
+    use evdev::KeyCode;
+
     use super::*;
+    use crate::keys::Stroke;
+    use crate::testutil::{TempDir, write_script};
+
+    struct CopyApp<'a> {
+        dir: &'a Path,
+        shortcut: Option<Vec<KeyCode>>,
+    }
+
+    impl Keys for CopyApp<'_> {
+        fn backspace(&mut self, _: usize) -> Result<()> {
+            panic!("неожиданный Backspace");
+        }
+
+        fn type_strokes(&mut self, _: &[Stroke]) -> Result<()> {
+            panic!("неожиданный набор");
+        }
+
+        fn combo(&mut self, keys: &[KeyCode]) -> Result<()> {
+            assert!(self.shortcut.replace(keys.to_vec()).is_none());
+            fs::write(self.dir.join("clip"), "Ghbdtn")?;
+            fs::write(self.dir.join("clip.types"), clipboard::UTF8)?;
+            Ok(())
+        }
+
+        fn chord(&mut self, _: &[KeyCode], _: KeyCode, _: usize) -> Result<()> {
+            panic!("неожиданное сочетание клавиш");
+        }
+    }
+
+    fn selection(dir: &Path) -> AutoSelection {
+        let active = Active::default();
+        active.set(Source::Wayland);
+        AutoSelection {
+            active,
+            wayland: wayland::tests::clipboard(dir),
+            x11: XClipboard::new(&Config::default(), "xclip"),
+            target: None,
+            notify: false,
+        }
+    }
+
+    fn focus(dir: &Path, window: &str) -> String {
+        fs::write(dir.join("focused"), window).unwrap();
+        write_script(
+            dir,
+            "hyprctl",
+            r#"[ "$1 $2" = "-j activewindow" ] && cat "$(dirname "$0")/focused""#,
+        )
+    }
+
+    #[test]
+    fn reads_primary_before_trying_copy() {
+        let dir = TempDir::new("selection-primary");
+        let mut selection = selection(&dir);
+        let hyprctl = focus(
+            &dir,
+            r#"{"address":"0x11","class":"","initialClass":"Kitty"}"#,
+        );
+        let mut keys = CopyApp {
+            dir: &dir,
+            shortcut: None,
+        };
+        fs::write(dir.join("primary"), "Ghbdtn").unwrap();
+        fs::write(dir.join("primary.types"), clipboard::UTF8).unwrap();
+        let read =
+            selection.read_with_focus(&mut keys, true, true, ActiveWindow::hyprland(&hyprctl));
+        assert_eq!(read.unwrap(), Some(("Ghbdtn".into(), true)));
+        assert!(keys.shortcut.is_none());
+    }
+
+    #[test]
+    fn copies_after_selection_gesture_without_focus_metadata() {
+        let dir = TempDir::new("selection-copy");
+        let mut selection = selection(&dir);
+        let mut keys = CopyApp {
+            dir: &dir,
+            shortcut: None,
+        };
+        assert!(
+            selection
+                .read_for_fix(&mut keys, false, false)
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            selection
+                .read_with_focus(&mut keys, true, false, None)
+                .unwrap()
+                .is_none()
+        );
+        assert!(keys.shortcut.is_none());
+
+        fs::write(dir.join("clip"), "прежний текст").unwrap();
+        fs::write(dir.join("clip.types"), clipboard::UTF8).unwrap();
+        assert_eq!(
+            selection
+                .read_with_focus(&mut keys, false, true, None)
+                .unwrap(),
+            Some(("Ghbdtn".into(), false)),
+        );
+        assert_eq!(
+            keys.shortcut.unwrap(),
+            [KeyCode::KEY_LEFTCTRL, KeyCode::KEY_INSERT]
+        );
+        assert_eq!(
+            fs::read_to_string(dir.join("clip")).unwrap(),
+            "прежний текст"
+        );
+    }
+
+    #[test]
+    fn copies_result_only_for_the_focused_terminal() {
+        let dir = TempDir::new("selection-terminal");
+        let mut selection = selection(&dir);
+        let hyprctl = focus(
+            &dir,
+            r#"{"address":"0x11","class":"com.mitchellh.ghostty"}"#,
+        );
+        let mut keys = CopyApp {
+            dir: &dir,
+            shortcut: None,
+        };
+        assert_eq!(
+            selection
+                .read_with_focus(&mut keys, false, true, ActiveWindow::hyprland(&hyprctl))
+                .unwrap(),
+            Some(("Ghbdtn".into(), true)),
+        );
+        assert_eq!(
+            keys.shortcut.take().unwrap(),
+            [
+                KeyCode::KEY_LEFTCTRL,
+                KeyCode::KEY_LEFTSHIFT,
+                KeyCode::KEY_C
+            ],
+        );
+        assert!(!dir.join("clip").exists());
+
+        selection.active.set(Source::None);
+        selection.copy_result("Привет").unwrap();
+        fs::write(
+            dir.join("focused"),
+            r#"{"address":"0x12","class":"com.mitchellh.ghostty"}"#,
+        )
+        .unwrap();
+        assert!(selection.check_focus().is_err());
+        assert!(selection.copy_result("пропустить").is_err());
+        assert!(selection.paste("пропустить", &mut keys).is_err());
+        assert!(keys.shortcut.is_none());
+        assert_eq!(fs::read_to_string(dir.join("clip")).unwrap(), "Привет");
+    }
+
+    #[test]
+    fn uses_clipboard_without_a_primary_watcher() {
+        let wayland = Facts {
+            wayland: true,
+            data_control: Some(false),
+            wl_clipboard: true,
+            x11: false,
+            xclip: false,
+        };
+        assert!(matches!(choose(&wayland), Choice::Wait(_, _)));
+        assert!(choose_clipboard(&wayland) == Source::Wayland);
+        let xwayland = Facts {
+            data_control: None,
+            x11: true,
+            xclip: true,
+            ..wayland
+        };
+        assert!(matches!(choose(&xwayland), Choice::Wait(_, _)));
+        assert!(choose_clipboard(&xwayland) == Source::X11);
+    }
 
     #[test]
     fn chooses_source() {

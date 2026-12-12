@@ -42,6 +42,10 @@ use taps::Taps;
 pub(crate) const SEGMENT_MAX: usize = 200;
 /// Касание тачпада короче этого считаем кликом (тап).
 const TOUCH_TAP_MAX: f64 = 0.3;
+/// Удержание кнопки мыши при выделении перетаскиванием.
+const MOUSE_SELECT_HOLD: f64 = 0.18;
+/// Максимальная пауза между кликами, выделяющими слово.
+const MOUSE_DOUBLE_CLICK: f64 = 0.35;
 /// Столько секунд после нашей вставки события PRIMARY не учитываются.
 const SELF_CHANGE_GRACE: f64 = 2.0;
 
@@ -50,6 +54,15 @@ struct Held {
     any: bool,
     shift: bool,
     modifier: bool,
+}
+
+#[derive(Default)]
+struct MouseSelection {
+    pressed_at: Option<f64>,
+    last_click_at: Option<f64>,
+    dragged: bool,
+    /// Во время нового удержания PRIMARY может прийти до отпускания кнопки.
+    pending_primary: Option<bool>,
 }
 
 pub(crate) struct Engine {
@@ -68,6 +81,9 @@ pub(crate) struct Engine {
     touch_down: HashMap<String, f64>,
     /// В PRIMARY актуальное выделение.
     selection_valid: bool,
+    /// Пользователь мог выделить текст мышью или сочетанием клавиш.
+    selection_attempted: bool,
+    mouse_selection: MouseSelection,
     /// До этого времени события PRIMARY — эхо нашей вставки.
     selection_ignore_until: f64,
     /// Раскладка, в которой сейчас набираются буквы.
@@ -104,6 +120,8 @@ impl Engine {
             taps: Taps::default(),
             touch_down: HashMap::new(),
             selection_valid: false,
+            selection_attempted: false,
+            mouse_selection: MouseSelection::default(),
             selection_ignore_until: 0.0,
             layout: None,
             layout_dirty: true,
@@ -123,7 +141,7 @@ impl Engine {
 
     pub(crate) fn set_selection(&mut self, selection: Option<Box<dyn Selection>>) {
         self.selection = selection;
-        self.selection_valid = false;
+        self.forget_selection();
     }
 
     pub(crate) fn set_config(&mut self, cfg: Config) {
@@ -168,16 +186,60 @@ impl Engine {
             // Автоповтор на Wayland делает само приложение со своей частотой:
             // сколько символов оно напечатало или стёрло — не узнать.
             2 if self.enabled && (is_char(key) || key == KeyCode::KEY_BACKSPACE) => {
-                self.reset("автоповтор")
+                self.selection_attempted = false;
+                self.reset("автоповтор");
             }
             _ => {}
         }
     }
 
-    pub fn button(&mut self, value: i32, _ts: f64) {
-        if value == 1 && self.enabled {
-            self.selection_valid = false; // клик снимает выделение; новое придёт событием PRIMARY
-            self.forget("клик");
+    pub fn button(&mut self, value: i32, ts: f64, left: bool) {
+        if !self.enabled {
+            return;
+        }
+        if !left {
+            if value == 1 {
+                self.forget_selection();
+                self.forget("клик");
+            }
+            return;
+        }
+        match value {
+            1 => {
+                self.selection_valid = false;
+                self.selection_attempted = false;
+                self.mouse_selection.pressed_at = Some(ts);
+                self.mouse_selection.dragged = false;
+                self.mouse_selection.pending_primary = None;
+                self.forget("клик");
+            }
+            0 => {
+                let Some(pressed) = self.mouse_selection.pressed_at.take() else {
+                    return;
+                };
+                let long_press = ts - pressed > MOUSE_SELECT_HOLD;
+                let dragged = self.mouse_selection.dragged;
+                let double_click = self
+                    .mouse_selection
+                    .last_click_at
+                    .is_some_and(|last| (0.0..=MOUSE_DOUBLE_CLICK).contains(&(pressed - last)));
+                let pending_primary = self.mouse_selection.pending_primary.take();
+                if long_press || double_click || dragged {
+                    self.note_selection_attempt();
+                    if let Some(valid) = pending_primary {
+                        self.selection_valid = valid;
+                    }
+                }
+                self.mouse_selection.last_click_at =
+                    (!long_press && !dragged && !self.selection_valid).then_some(ts);
+            }
+            _ => {}
+        }
+    }
+
+    pub(crate) fn drag(&mut self) {
+        if self.mouse_selection.pressed_at.is_some() {
+            self.mouse_selection.dragged = true;
         }
     }
 
@@ -191,8 +253,9 @@ impl Engine {
                     .touch_down
                     .remove(device)
                     .is_some_and(|start| ts - start <= TOUCH_TAP_MAX);
-                if tapped {
-                    self.button(1, ts); // тап по тачпаду = клик
+                if tapped && self.enabled {
+                    self.forget_selection();
+                    self.forget("тап по тачпаду");
                 }
             }
             _ => {}
@@ -200,20 +263,30 @@ impl Engine {
     }
 
     pub(crate) fn primary_changed(&mut self, size: usize) {
-        if self.enabled && (self.hooks.clock)() >= self.selection_ignore_until {
+        if !self.enabled {
+            return;
+        }
+        if (self.hooks.clock)() >= self.selection_ignore_until {
             self.selection_valid = size > 0;
+            if self.selection_valid {
+                self.mouse_selection.last_click_at = None;
+            }
+            self.mouse_selection.pending_primary = None;
+        } else if self.mouse_selection.pressed_at.is_some() {
+            self.mouse_selection.pending_primary = Some(size > 0);
         }
     }
 
-    /// После потери событий: зажатые клавиши берутся у ядра, буфер забывается.
+    /// После потери событий зажатые клавиши берутся у ядра, буфер и выделение забываются.
     pub(crate) fn resync(&mut self, held: HashSet<KeyCode>) {
         self.down = held;
+        self.forget_selection();
         self.forget("пересинхронизация");
     }
 
     pub(crate) fn set_enabled(&mut self, flag: bool) {
         self.enabled = flag;
-        self.selection_valid = false;
+        self.forget_selection();
         self.forget(if flag {
             "снова работаю"
         } else {
@@ -240,13 +313,18 @@ impl Engine {
             self.layout_dirty |= key == KeyCode::KEY_CAPSLOCK;
             return;
         }
+        let extends_selection = held.shift && is_nav(key);
         if held.modifier {
-            // Ctrl+V, Alt+Tab, Ctrl+Backspace… Выделение переживает только копирование
-            // и Ctrl+Shift+стрелки; Ctrl+A пришлёт новое событием PRIMARY.
-            let keeps_selection =
-                key == KeyCode::KEY_C || key == KeyCode::KEY_INSERT || (held.shift && is_nav(key));
+            // Сохраняем выделение при копировании и Ctrl+Shift+стрелках.
+            // Alt/Meta могут менять фокус; Ctrl+A пришлёт новое событие PRIMARY.
+            let alt_or_meta = self.down.iter().any(|&k| is_modifier(k) && !is_ctrl(k));
+            let keeps_selection = !alt_or_meta
+                && (key == KeyCode::KEY_C || key == KeyCode::KEY_INSERT || extends_selection);
             if !keeps_selection {
-                self.selection_valid = false;
+                self.forget_selection();
+            }
+            if !alt_or_meta && (extends_selection || (key == KeyCode::KEY_A && !held.shift)) {
+                self.note_selection_attempt();
             }
             self.reset("сочетание клавиш");
             self.layout_dirty = true;
@@ -255,12 +333,14 @@ impl Engine {
         if is_char(key) {
             self.typed(key, held.shift);
         } else if key == KeyCode::KEY_BACKSPACE {
-            self.selection_valid = false;
+            self.forget_selection();
             self.buf.pop();
         } else {
             // Стрелки, Home/End, Enter, Tab, Esc, Delete, F1…
-            if !(held.shift && is_nav(key)) {
-                self.selection_valid = false; // Shift+стрелки выделение только расширяют
+            if extends_selection {
+                self.note_selection_attempt();
+            } else {
+                self.forget_selection();
             }
             self.reset("курсор сдвинулся");
             self.layout_dirty = true;
@@ -274,13 +354,13 @@ impl Engine {
             }
         } else if self.taps.lone_mod_released(key) && !is_ctrl(key) {
             // Одиночный Alt открывает меню, Meta — лаунчер: фокус ушёл.
-            self.selection_valid = false;
+            self.forget_selection();
             self.reset("одиночный Alt/Meta");
         }
     }
 
     fn typed(&mut self, key: KeyCode, shift: bool) {
-        self.selection_valid = false;
+        self.forget_selection();
         if key != KeyCode::KEY_SPACE && (self.layout_dirty || self.buf.at_word_start()) {
             self.layout = self.current_layout();
             self.layout_dirty = false;
@@ -316,6 +396,17 @@ impl Engine {
         self.reset(why);
     }
 
+    fn forget_selection(&mut self) {
+        self.selection_valid = false;
+        self.selection_attempted = false;
+        self.mouse_selection = MouseSelection::default();
+    }
+
+    fn note_selection_attempt(&mut self) {
+        self.selection_attempted = true;
+        self.selection_ignore_until = 0.0;
+    }
+
     /// Забыть только буфер. В отличие от `forget`, начатый ⇧⇧ и раскладка
     /// остаются: клик прерывает ⇧⇧ (`forget`), а автоповтор — нет (`reset`).
     fn reset(&mut self, why: &str) {
@@ -342,14 +433,16 @@ impl Engine {
     // Исправление.
 
     pub(crate) fn trigger(&mut self) {
+        self.mouse_selection.last_click_at = None;
         if let Some(reason) = (self.hooks.guard)() {
             info!("⇧⇧ пропущен: {reason}");
-            self.selection_valid = false;
+            self.forget_selection();
             self.reset("исправлять нельзя");
             return;
         }
-        let result = if self.selection_valid && self.selection.is_some() {
-            self.fix_selection()
+        let allow_copy = self.cfg.selection && self.selection_attempted && self.buf.is_empty();
+        let result = if (self.selection_valid || allow_copy) && self.selection.is_some() {
+            self.fix_selection(allow_copy)
         } else if !self.buf.is_empty() {
             self.fix_word()
         } else {
@@ -464,9 +557,10 @@ impl Engine {
         }
     }
 
-    fn fix_selection(&mut self) -> Result<()> {
-        self.selection_valid = false;
-        let Some(text) = self.read_selection() else {
+    fn fix_selection(&mut self, allow_copy: bool) -> Result<()> {
+        let primary_valid = self.selection_valid;
+        self.forget_selection();
+        let Some((text, copy_only)) = self.read_selection(primary_valid, allow_copy)? else {
             return Ok(());
         };
         self.codes = self.backend.layouts()?;
@@ -478,8 +572,22 @@ impl Engine {
             );
             return Ok(());
         };
-        let how = self.replace_selection(&text, &from, &to, tgt, current)?;
-        self.switched_to(current.map(|_| tgt));
+        let how = if copy_only {
+            let converted = keymap::convert_text(&text, &from, &to);
+            let selection = self
+                .selection
+                .as_mut()
+                .context("нечем скопировать выделение")?;
+            self.selection_ignore_until = (self.hooks.clock)() + SELF_CHANGE_GRACE;
+            selection.copy_result(&converted)?;
+            self.selection_ignore_until = (self.hooks.clock)() + SELF_CHANGE_GRACE;
+            self.reset("исправленное выделение скопировано");
+            "копирование"
+        } else {
+            let how = self.replace_selection(&text, &from, &to, tgt, current)?;
+            self.switched_to(current.map(|_| tgt));
+            how
+        };
         let length = text.chars().count();
         self.record(ActionKind::Selection, length, Some(src), Some(tgt));
         info!(
@@ -491,22 +599,28 @@ impl Engine {
     }
 
     /// Текст выделения, если его можно исправить.
-    fn read_selection(&mut self) -> Option<String> {
-        let Some(text) = self
+    fn read_selection(
+        &mut self,
+        primary_valid: bool,
+        allow_copy: bool,
+    ) -> Result<Option<(String, bool)>> {
+        let selection = self
             .selection
             .as_mut()
-            .and_then(|s| s.read_primary())
-            .filter(|t| !t.is_empty())
+            .context("нечем прочитать выделение")?;
+        let Some((text, copy_only)) = selection
+            .read_for_fix(self.keys.as_mut(), primary_valid, allow_copy)?
+            .filter(|(t, _)| !t.is_empty())
         else {
             debug!("⇧⇧: выделение пустое");
-            return None;
+            return Ok(None);
         };
         let length = text.chars().count();
         if length > self.cfg.max_selection {
             info!("выделение длиннее max_selection ({length}), пропускаю");
-            return None;
+            return Ok(None);
         }
-        Some(text)
+        Ok(Some((text, copy_only)))
     }
 
     /// В какой раскладке набран `text` и в какую его перевести: номера
@@ -520,6 +634,13 @@ impl Engine {
         let src = keymap::detect_source(text, &tables, current)?;
         let tgt = keymap::next_with_table(src, &tables)?;
         Some([(src, tables[src].clone()?), (tgt, tables[tgt].clone()?)])
+    }
+
+    fn check_selection_focus(&self) -> Result<()> {
+        self.selection
+            .as_ref()
+            .context("нечем заменить выделение")?
+            .check_focus()
     }
 
     /// Заменить выделенный `text` тем, что дали бы те же клавиши в раскладке
@@ -536,6 +657,7 @@ impl Engine {
         // CapsLock, переключающий раскладку, регистр не меняет.
         let caps = !self.keymap.caps_switches_group && (self.hooks.caps_on)();
         let plan = keymap::plan_strokes(text, from, to, caps, tgt);
+        self.check_selection_focus()?;
         // Наша вставка сама меняет PRIMARY и буфер обмена. Отсчёт — и до неё:
         // если она оборвётся ошибкой, второй установки ниже не будет.
         self.selection_ignore_until = (self.hooks.clock)() + SELF_CHANGE_GRACE;
@@ -543,6 +665,7 @@ impl Engine {
         let how = match &plan {
             Some(strokes) if self.cfg.selection_method == SelectionMethod::Type => {
                 self.switch_from(current, tgt)?;
+                self.check_selection_focus()?;
                 self.keys.type_strokes(strokes)?; // набор поверх выделения заменяет его
                 "набор"
             }

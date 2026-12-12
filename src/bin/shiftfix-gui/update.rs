@@ -209,23 +209,45 @@ fn package_version(cargo_toml: &str) -> Option<String> {
 
 /// Версия `a` новее `b`. Числа через точку сравниваются по порядку (0.10.0
 /// новее 0.9.1, 0.5 — то же, что 0.5.0); при равных числах выпуск новее
-/// предварительной версии (0.5.0 новее 0.5.0-dev).
+/// предварительной версии, а предварительные версии сравниваются по SemVer.
 fn newer(a: &str, b: &str) -> bool {
-    fn parse(version: &str) -> (Vec<u64>, bool) {
+    fn parse(version: &str) -> (Vec<u64>, Option<&str>) {
         let version = version.trim().trim_start_matches('v');
         let version = version.split('+').next().unwrap_or_default(); // без сведений о сборке
-        let (numbers, release) = match version.split_once('-') {
-            Some((numbers, _)) => (numbers, false),
-            None => (version, true),
+        let (numbers, prerelease) = match version.split_once('-') {
+            Some((numbers, prerelease)) => (numbers, Some(prerelease)),
+            None => (version, None),
         };
         let numbers = numbers.split('.').map(|n| n.parse().unwrap_or(0)).collect();
-        (numbers, release)
+        (numbers, prerelease)
     }
-    let ((mut a, a_release), (mut b, b_release)) = (parse(a), parse(b));
+
+    fn identifier_key(identifier: &str) -> (bool, usize, &str) {
+        if !identifier.is_empty() && identifier.bytes().all(|c| c.is_ascii_digit()) {
+            // Сравниваем числа любой длины по числу значащих цифр, затем по цифрам.
+            let digits = identifier.trim_start_matches('0');
+            (false, digits.len(), digits)
+        } else {
+            // Текстовые идентификаторы старше числовых и сравниваются как строки.
+            (true, 0, identifier)
+        }
+    }
+
+    let ((mut a, a_prerelease), (mut b, b_prerelease)) = (parse(a), parse(b));
     let len = a.len().max(b.len());
     a.resize(len, 0);
     b.resize(len, 0);
-    (a, a_release) > (b, b_release)
+    if a != b {
+        return a > b;
+    }
+    match (a_prerelease, b_prerelease) {
+        (None, Some(_)) => true,
+        (Some(a), Some(b)) => a
+            .split('.')
+            .map(identifier_key)
+            .gt(b.split('.').map(identifier_key)),
+        _ => false,
+    }
 }
 
 /// Терминалы, которые ищет «Обновить», по порядку (до них — `$TERMINAL`), и
@@ -407,6 +429,30 @@ mod tests {
         assert!(!newer("0.5.0-dev", "0.5.0"));
         assert!(newer("0.5.0-dev", "0.4.0"));
         assert!(!newer("0.5.0+build.2", "0.5.0"));
+    }
+
+    #[test]
+    fn prerelease_versions_follow_semver_precedence() {
+        let ascending = [
+            "0.6.1-alpha",
+            "0.6.1-alpha.1",
+            "0.6.1-alpha.beta",
+            "0.6.1-beta",
+            "0.6.1-beta.2",
+            "0.6.1-beta.11",
+            "0.6.1-rc.2",
+            "0.6.1-rc.10",
+            "0.6.1",
+        ];
+        for pair in ascending.windows(2) {
+            assert!(newer(pair[1], pair[0]), "{pair:?}");
+            assert!(!newer(pair[0], pair[1]), "{pair:?}");
+        }
+
+        assert!(newer("0.6.1-rc.100000000000000000000", "0.6.1-rc.10"));
+        assert!(newer("v0.6-rc.10+build.1", "0.6.0-rc.2+build.2"));
+        assert!(!newer("v0.6-rc.10+build.2", "0.6.0-rc.10+build.1"));
+        assert!(!newer("0.6.0-rc.10+build.1", "v0.6-rc.10+build.2"));
     }
 
     #[test]

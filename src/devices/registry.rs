@@ -12,7 +12,7 @@ use std::thread;
 use std::time::{Duration, Instant, UNIX_EPOCH};
 
 use evdev::raw_stream::RawDevice;
-use evdev::{EventType, InputEvent, KeyCode, LedCode, SynchronizationCode};
+use evdev::{EventType, InputEvent, KeyCode, LedCode, RelativeAxisCode, SynchronizationCode};
 use log::{info, warn};
 
 use super::{DeviceInfo, Identity, Role, Rules, event_nodes, node_number};
@@ -59,7 +59,10 @@ pub enum Event {
     Button {
         value: i32,
         ts: f64,
+        left: bool,
     },
+    /// Первое движение указателя с зажатой левой кнопкой.
+    Drag,
     Touch {
         device: Arc<str>,
         value: i32,
@@ -180,6 +183,7 @@ impl Registry {
         let spawned = thread::Builder::new()
             .name(format!("evdev {}", path.display()))
             .spawn(move || {
+                let mut watch_drag = false;
                 'read: loop {
                     let events = match dev.fetch_events() {
                         Ok(events) => events,
@@ -191,7 +195,7 @@ impl Registry {
                             .last_event
                             .store(registry.now_ms(), Ordering::Relaxed);
                         let role = Role::from_u8(shared.role.load(Ordering::Relaxed));
-                        if let Some(event) = translate(role, &tag, event)
+                        if let Some(event) = translate(role, &tag, event, &mut watch_drag)
                             && !(registry.send)(event)
                         {
                             break 'read;
@@ -299,9 +303,19 @@ impl Registry {
 }
 
 /// Перевод события evdev для движка с учётом роли устройства.
-pub fn translate(role: Role, tag: &Arc<str>, event: InputEvent) -> Option<Event> {
+fn translate(
+    role: Role,
+    tag: &Arc<str>,
+    event: InputEvent,
+    watch_drag: &mut bool,
+) -> Option<Event> {
     if !role.listens() {
+        *watch_drag = false;
         return None;
+    }
+    let can_drag = !matches!(role, Role::Touchscreen | Role::Tablet);
+    if !can_drag {
+        *watch_drag = false;
     }
     let ts = event
         .timestamp()
@@ -311,13 +325,21 @@ pub fn translate(role: Role, tag: &Arc<str>, event: InputEvent) -> Option<Event>
         let key = KeyCode::new(event.code());
         let value = event.value();
         return if is_click(key) {
-            Some(Event::Button { value, ts })
+            let left = key == KeyCode::BTN_LEFT && can_drag;
+            match value {
+                1 => *watch_drag = left,
+                0 if left => *watch_drag = false,
+                _ => {}
+            }
+            Some(Event::Button { value, ts, left })
         } else if key == KeyCode::BTN_TOUCH {
             match role {
                 // Касание экрана или пера — всегда клик: курсор и фокус могли сместиться.
-                Role::Touchscreen | Role::Tablet => {
-                    (value == 1).then_some(Event::Button { value: 1, ts })
-                }
+                Role::Touchscreen | Role::Tablet => (value == 1).then_some(Event::Button {
+                    value: 1,
+                    ts,
+                    left: false,
+                }),
                 // На тачпаде кликом считается только короткий тап.
                 _ => Some(Event::Touch {
                     device: tag.clone(),
@@ -333,7 +355,22 @@ pub fn translate(role: Role, tag: &Arc<str>, event: InputEvent) -> Option<Event>
     }
     let dropped = event.event_type() == EventType::SYNCHRONIZATION
         && event.code() == SynchronizationCode::SYN_DROPPED.0;
-    dropped.then_some(Event::Dropped)
+    if dropped {
+        *watch_drag = false;
+        return Some(Event::Dropped);
+    }
+    if *watch_drag
+        && event.event_type() == EventType::RELATIVE
+        && matches!(
+            RelativeAxisCode(event.code()),
+            RelativeAxisCode::REL_X | RelativeAxisCode::REL_Y
+        )
+        && event.value() != 0
+    {
+        *watch_drag = false;
+        return Some(Event::Drag);
+    }
+    None
 }
 
 #[cfg(test)]
@@ -429,16 +466,22 @@ mod tests {
     #[test]
     fn touch_means_click_on_screens_only() {
         let tag: Arc<str> = "/dev/input/event7".into();
-        let touch = |role, value| {
+        let mut watch_drag = false;
+        let mut touch = |role, value| {
             translate(
                 role,
                 &tag,
                 InputEvent::new(EventType::KEY.0, KeyCode::BTN_TOUCH.code(), value),
+                &mut watch_drag,
             )
         };
         assert!(matches!(
             touch(Role::Touchscreen, 1),
-            Some(Event::Button { value: 1, .. })
+            Some(Event::Button {
+                value: 1,
+                left: false,
+                ..
+            })
         ));
         assert!(touch(Role::Touchscreen, 0).is_none());
         assert!(matches!(touch(Role::Tablet, 1), Some(Event::Button { .. })));
@@ -451,6 +494,7 @@ mod tests {
             Role::Keyboard,
             &tag,
             InputEvent::new(EventType::KEY.0, KeyCode::KEY_A.code(), 1),
+            &mut watch_drag,
         );
         assert!(matches!(
             key,
@@ -464,6 +508,7 @@ mod tests {
             Role::Tablet,
             &tag,
             InputEvent::new(EventType::KEY.0, KeyCode::BTN_STYLUS.code(), 1),
+            &mut watch_drag,
         );
         assert!(pen_button.is_none());
         let dropped = InputEvent::new(
@@ -472,16 +517,59 @@ mod tests {
             0,
         );
         assert!(matches!(
-            translate(Role::Mouse, &tag, dropped),
+            translate(Role::Mouse, &tag, dropped, &mut watch_drag),
             Some(Event::Dropped)
         ));
         assert!(
             translate(
                 Role::Mouse,
                 &tag,
-                InputEvent::new(EventType::RELATIVE.0, 0, 5)
+                InputEvent::new(EventType::RELATIVE.0, 0, 5),
+                &mut watch_drag,
             )
             .is_none()
         );
+    }
+
+    #[test]
+    fn left_button_reports_only_first_nonzero_pointer_motion() {
+        let tag: Arc<str> = "/dev/input/event7".into();
+        let mut watch_drag = false;
+        let mut mouse = |event| translate(Role::Mouse, &tag, event, &mut watch_drag);
+        let key = |code: KeyCode, value| InputEvent::new(EventType::KEY.0, code.code(), value);
+        let motion =
+            |axis: RelativeAxisCode, value| InputEvent::new(EventType::RELATIVE.0, axis.0, value);
+        let move_x = motion(RelativeAxisCode::REL_X, 4);
+        let move_y = motion(RelativeAxisCode::REL_Y, -2);
+        let left_down = key(KeyCode::BTN_LEFT, 1);
+        let left_up = key(KeyCode::BTN_LEFT, 0);
+        let right_down = key(KeyCode::BTN_RIGHT, 1);
+        let dropped = InputEvent::new(
+            EventType::SYNCHRONIZATION.0,
+            SynchronizationCode::SYN_DROPPED.0,
+            0,
+        );
+
+        assert!(mouse(move_x).is_none());
+        assert!(matches!(
+            mouse(left_down),
+            Some(Event::Button { left: true, .. })
+        ));
+        assert!(mouse(motion(RelativeAxisCode::REL_Y, 0)).is_none());
+        assert!(mouse(motion(RelativeAxisCode::REL_WHEEL, 1)).is_none());
+        assert!(matches!(mouse(move_y), Some(Event::Drag)));
+        assert!(mouse(move_x).is_none());
+        mouse(left_up);
+
+        for cancel in [left_up, dropped, right_down] {
+            mouse(left_down);
+            mouse(cancel);
+            assert!(mouse(move_x).is_none());
+        }
+        assert!(matches!(
+            mouse(right_down),
+            Some(Event::Button { left: false, .. })
+        ));
+        assert!(mouse(move_y).is_none());
     }
 }

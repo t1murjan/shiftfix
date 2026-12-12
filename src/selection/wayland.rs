@@ -39,13 +39,15 @@ impl WlClipboard {
             Duration::from_secs(1),
         )
         .ok()?;
-        // Ошибка — «Nothing is copied».
-        list.ok.then(|| {
+        if !list.ok {
+            return (list.stderr == "Nothing is copied").then(Vec::new);
+        }
+        Some(
             String::from_utf8_lossy(&list.stdout)
                 .split_whitespace()
                 .map(String::from)
-                .collect()
-        })
+                .collect(),
+        )
     }
 
     fn read_from(&self, primary: bool, mime: &str) -> Option<Vec<u8>> {
@@ -157,7 +159,7 @@ pub fn watch(send: &dyn Fn(Event) -> bool, stop: &AtomicBool, wl_paste: &str) ->
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use std::fs;
     use std::path::Path;
 
@@ -185,7 +187,7 @@ cat > "$d/clip"; printf '%s\n' "$2" > "$d/clip.types""#;
         )
     }
 
-    fn clipboard(dir: &Path) -> WlClipboard {
+    pub(in crate::selection) fn clipboard(dir: &Path) -> WlClipboard {
         let (paste, copy) = fake_tools(dir);
         let cfg = Config {
             paste_restore: Duration::ZERO,
@@ -208,6 +210,16 @@ cat > "$d/clip"; printf '%s\n' "$2" > "$d/clip.types""#;
         assert_eq!(clip.read_primary().as_deref(), Some("Ghbdtn"));
         fs::write(dir.join("primary.types"), "image/png\n").unwrap();
         assert_eq!(clip.read_primary(), None);
+    }
+
+    #[test]
+    fn distinguishes_empty_clipboard_from_command_failure() {
+        let dir = TempDir::new("clip-types");
+        assert_eq!(clipboard(&dir).types(), Some(vec![]));
+
+        let failed_paste = write_script(&dir, "failed", "echo 'Failed to connect' >&2; exit 1");
+        let clip = WlClipboard::new(&Config::default(), &failed_paste, "wl-copy");
+        assert_eq!(clip.types(), None);
     }
 
     #[test]

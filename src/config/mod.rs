@@ -156,19 +156,41 @@ impl Settings {
                     }
                 }
             }
-            if !include("devices") {
-                return;
+            if include("devices") {
+                self.write_devices(doc);
             }
-            // [devices] заменяется целиком: удалённая роль устройства должна исчезнуть.
-            let mut devices = toml_edit::Table::new();
-            for (key, role) in &self.devices {
-                devices.insert(key, toml_edit::value(role.as_str()));
-            }
-            if let Some(old) = doc.get("devices").and_then(toml_edit::Item::as_table) {
-                *devices.decor_mut() = old.decor().clone();
-            }
-            doc.insert("devices", toml_edit::Item::Table(devices));
         })
+    }
+
+    /// Обновить роли на месте, сохранив оформление оставшихся записей.
+    fn write_devices(&self, doc: &mut toml_edit::DocumentMut) {
+        let empty_table = || toml_edit::Item::Table(toml_edit::Table::new());
+        let item = doc.entry("devices").or_insert_with(empty_table);
+        if !item.is_table_like() {
+            *item = empty_table();
+        }
+        let devices = item.as_table_like_mut().expect("таблица устройств");
+        let removed: Vec<_> = devices
+            .iter()
+            .map(|(key, _)| key)
+            .filter(|&key| !self.devices.contains_key(key))
+            .map(str::to_owned)
+            .collect();
+        for key in removed {
+            devices.remove(&key);
+        }
+        for (key, role) in &self.devices {
+            let role = role.as_str();
+            match devices.get_mut(key) {
+                Some(slot) if slot.as_str() != Some(role) => {
+                    file::set_value(slot, &toml_edit::value(role));
+                }
+                Some(_) => {}
+                None => {
+                    devices.insert(key, toml_edit::value(role));
+                }
+            }
+        }
     }
 }
 

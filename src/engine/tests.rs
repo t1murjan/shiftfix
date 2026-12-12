@@ -18,6 +18,9 @@ struct World {
     sel: Option<(usize, usize)>,
     primary: Option<String>,
     clipboard: String,
+    selection_reads: Vec<(bool, bool)>,
+    copy_only: bool,
+    focus_changed: bool,
     caps: bool,
     known_layout: bool,
     /// Переключатель раскладки не отвечает.
@@ -148,6 +151,43 @@ impl Selection for FakeSelection {
     fn read_primary(&mut self) -> Option<String> {
         self.0.borrow().primary.clone()
     }
+
+    fn read_for_fix(
+        &mut self,
+        _keys: &mut dyn Keys,
+        primary_valid: bool,
+        allow_copy: bool,
+    ) -> Result<Option<(String, bool)>> {
+        let mut w = self.0.borrow_mut();
+        w.selection_reads.push((primary_valid, allow_copy));
+        let text = if primary_valid {
+            w.primary.clone()
+        } else {
+            None
+        };
+        let text = text.or_else(|| {
+            if allow_copy {
+                w.sel
+                    .map(|(start, end)| w.text[start..end].iter().collect())
+            } else {
+                None
+            }
+        });
+        Ok(text.map(|text| (text, w.copy_only)))
+    }
+
+    fn copy_result(&mut self, text: &str) -> Result<()> {
+        self.0.borrow_mut().clipboard = text.to_owned();
+        Ok(())
+    }
+
+    fn check_focus(&self) -> Result<()> {
+        if self.0.borrow().focus_changed {
+            bail!("фокус сменился");
+        }
+        Ok(())
+    }
+
     fn paste(&mut self, text: &str, keys: &mut dyn Keys) -> Result<()> {
         let (old, paste_keys) = {
             let mut w = self.0.borrow_mut();
@@ -191,6 +231,9 @@ impl Rig {
             sel: None,
             primary: None,
             clipboard: "OLD".into(),
+            selection_reads: Vec::new(),
+            copy_only: false,
+            focus_changed: false,
             caps: false,
             known_layout,
             backend_down: false,
@@ -284,8 +327,8 @@ impl Rig {
 
     fn click(&mut self) {
         self.t += 0.1;
-        self.eng.button(1, self.t);
-        self.eng.button(0, self.t + 0.05);
+        self.eng.button(1, self.t, true);
+        self.eng.button(0, self.t + 0.05, true);
     }
 
     /// В поле `text`, его выделили мышью: клик, приложение публикует PRIMARY.
@@ -302,6 +345,28 @@ impl Rig {
         // Выделяют не сразу после прошлой вставки: это не её эхо.
         self.clock.set(self.clock.get() + SELF_CHANGE_GRACE + 1.0);
         self.eng.primary_changed(text.len());
+    }
+
+    fn select_without_primary(&mut self, text: &str) {
+        let mut w = self.w.borrow_mut();
+        w.set_text(text);
+        w.sel = Some((0, w.text.len()));
+        w.primary = None;
+    }
+
+    fn hold_mouse_button(&mut self) {
+        self.t += 0.1;
+        self.eng.button(1, self.t, true);
+        self.t += 0.2;
+        self.eng.button(0, self.t, true);
+    }
+
+    fn drag_mouse(&mut self) {
+        self.t += 0.1;
+        self.eng.button(1, self.t, true);
+        self.eng.drag();
+        self.t += 0.05;
+        self.eng.button(0, self.t, true);
     }
 
     fn text(&self) -> String {
@@ -591,6 +656,18 @@ fn resync_uses_keys_held_by_kernel() {
 }
 
 #[test]
+fn resync_forgets_stale_primary() {
+    let mut r = Rig::new();
+    r.select_text("ghbdtn");
+    r.w.borrow_mut().sel = None; // Пока события терялись, приложение сняло выделение.
+    r.eng.resync(HashSet::new());
+
+    r.shift2();
+    r.assert_shows("ghbdtn", 0);
+    assert_eq!(r.emitted(), 0);
+}
+
+#[test]
 fn inactive_session_blocks_fix_and_forgets() {
     let mut r = Rig::new();
     r.type_text("ghbdtn");
@@ -753,6 +830,132 @@ fn selection_is_pasted_and_cycles_back() {
 }
 
 #[test]
+fn selection_without_primary_uses_copy_after_selection_gesture() {
+    const CTRL: KeyCode = KeyCode::KEY_LEFTCTRL;
+    let gestures: [fn(&mut Rig); 6] = [
+        Rig::drag_mouse,
+        Rig::hold_mouse_button,
+        |r| {
+            r.click();
+            r.click();
+        },
+        |r| r.press_with(&[CTRL], KeyCode::KEY_A),
+        |r| r.press_with(&[LS], KeyCode::KEY_LEFT),
+        |r| r.press_with(&[CTRL, LS], KeyCode::KEY_RIGHT),
+    ];
+    for (index, gesture) in gestures.into_iter().enumerate() {
+        let mut r = Rig::new();
+        r.select_without_primary("ghbdtn");
+        gesture(&mut r);
+        r.shift2();
+
+        assert_eq!(r.text(), "привет", "жест {index}");
+        assert_eq!(
+            r.w.borrow().selection_reads,
+            [(false, true)],
+            "жест {index}"
+        );
+        assert_eq!(r.w.borrow().clipboard, "OLD");
+    }
+}
+
+#[test]
+fn selection_without_primary_skips_copy_after_click_shortcut_or_resync() {
+    let clear: [fn(&mut Rig); 5] = [
+        Rig::click,
+        |r| {
+            r.eng.button(1, r.t + 0.1, false);
+            r.eng.button(0, r.t + 0.4, false);
+        },
+        |r| r.press_with(&[KeyCode::KEY_LEFTALT], KeyCode::KEY_TAB),
+        |r| r.press_with(&[KeyCode::KEY_LEFTCTRL, LS], KeyCode::KEY_A),
+        |r| r.eng.resync(HashSet::new()),
+    ];
+    for after_gesture in clear {
+        let mut r = Rig::new();
+        r.select_without_primary("ghbdtn");
+        r.hold_mouse_button();
+        after_gesture(&mut r);
+        r.shift2();
+
+        r.assert_shows("ghbdtn", 0);
+        assert!(r.w.borrow().selection_reads.is_empty());
+    }
+}
+
+#[test]
+fn selection_without_primary_yields_to_buffered_word() {
+    let mut r = Rig::new();
+    r.type_text("ghbdtn");
+    r.eng.selection_attempted = true;
+    r.shift2();
+
+    r.assert_shows("привет", 1);
+    assert!(r.w.borrow().selection_reads.is_empty());
+    assert_eq!(r.eng.actions()[0].kind, ActionKind::Word);
+}
+
+#[test]
+fn selection_copy_only_skips_replacement_layout_switch_and_undo() {
+    let mut r = Rig::build(&["us", "ru"], SelectionMethod::Type, true);
+    r.select_text("Ghbdtn");
+    r.w.borrow_mut().copy_only = true;
+    r.eng.cfg.max_selection = 5;
+    r.shift2();
+    assert_eq!(r.w.borrow().clipboard, "OLD");
+
+    r.select_text("Ghbdtn");
+    r.eng.cfg.max_selection = 6;
+    r.shift2();
+    r.assert_shows("Ghbdtn", 0);
+    assert_eq!(r.w.borrow().clipboard, "Привет");
+    assert_eq!(r.emitted(), 0);
+    assert_eq!(r.eng.actions()[0].kind, ActionKind::Selection);
+
+    r.eng.primary_changed(6); // Эхо копирования не запускает повторную обработку.
+    r.shift2();
+    r.assert_shows("Ghbdtn", 0);
+    assert_eq!(r.eng.actions().len(), 1);
+    assert_eq!(r.emitted(), 0);
+}
+
+#[test]
+fn selection_replacement_requires_unchanged_focus() {
+    for method in [SelectionMethod::Paste, SelectionMethod::Type] {
+        let mut r = Rig::build(&["us", "ru"], method, true);
+        r.select_text("ghbdtn");
+        r.w.borrow_mut().focus_changed = true;
+        r.shift2();
+
+        r.assert_shows("ghbdtn", 0);
+        assert_eq!(r.emitted(), 0);
+        assert!(r.eng.actions().is_empty());
+    }
+}
+
+#[test]
+fn new_mouse_selection_is_read_during_paste_echo_grace() {
+    let mut r = Rig::new();
+    r.select_text("ghbdtn");
+    r.shift2();
+    r.assert_shows("привет", 1);
+    r.eng.primary_changed(6); // эхо вставки
+
+    r.t += 0.1;
+    r.eng.button(1, r.t, true);
+    r.eng.drag();
+    r.select_without_primary("руддщ");
+    r.w.borrow_mut().primary = Some("руддщ".into());
+    r.eng.primary_changed(10); // новое выделение пришло до отпускания кнопки
+    r.t += 0.05;
+    r.eng.button(0, r.t, true);
+    r.shift2();
+
+    r.assert_shows("hello", 0);
+    assert_eq!(r.w.borrow().selection_reads, [(true, false), (true, true)]);
+}
+
+#[test]
 fn selection_mixed_and_reverse() {
     let mut r = Rig::new();
     r.select_text("ghbdtn мир");
@@ -790,8 +993,9 @@ fn selection_by_typing_handles_capslock() {
 #[test]
 fn copying_and_extending_keep_selection() {
     const CTRL: KeyCode = KeyCode::KEY_LEFTCTRL;
-    let keep: [(&[KeyCode], KeyCode); 4] = [
+    let keep: [(&[KeyCode], KeyCode); 5] = [
         (&[CTRL], KeyCode::KEY_C),
+        (&[CTRL, LS], KeyCode::KEY_C),
         (&[CTRL], KeyCode::KEY_INSERT),
         (&[LS], KeyCode::KEY_LEFT),
         (&[CTRL, LS], KeyCode::KEY_RIGHT),
@@ -814,6 +1018,29 @@ fn copying_and_extending_keep_selection() {
         r.select_text("ghbdtn");
         r.press_with(hold, key);
         r.shift2();
+        assert_eq!(r.emitted(), 0, "{hold:?}+{key:?}");
+    }
+}
+
+#[test]
+fn alt_and_meta_shortcuts_forget_stale_primary() {
+    const ALT: KeyCode = KeyCode::KEY_LEFTALT;
+    const META: KeyCode = KeyCode::KEY_RIGHTMETA;
+    const CTRL: KeyCode = KeyCode::KEY_LEFTCTRL;
+    let shortcuts: [(&[KeyCode], KeyCode); 4] = [
+        (&[ALT], KeyCode::KEY_INSERT),
+        (&[META], KeyCode::KEY_C),
+        (&[CTRL, ALT], KeyCode::KEY_C),
+        (&[CTRL, META, LS], KeyCode::KEY_RIGHT),
+    ];
+    for (hold, key) in shortcuts {
+        let mut r = Rig::new();
+        r.select_text("ghbdtn");
+        r.press_with(hold, key);
+        r.w.borrow_mut().sel = None; // Приложение сняло выделение, а PRIMARY остался.
+
+        r.shift2();
+        assert_eq!(r.text(), "ghbdtn", "{hold:?}+{key:?}");
         assert_eq!(r.emitted(), 0, "{hold:?}+{key:?}");
     }
 }
@@ -846,6 +1073,7 @@ fn stale_primary_after_click_is_ignored() {
     r.w.borrow_mut().sel = None;
     r.shift2();
     assert_eq!((r.text().as_str(), r.emitted()), ("ghbdtn", 0));
+    assert!(r.w.borrow().selection_reads.is_empty());
 }
 
 #[test]

@@ -4,6 +4,7 @@
 use std::fs;
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use anyhow::{Context, Result};
 
@@ -98,13 +99,6 @@ fn real_path(path: &Path) -> PathBuf {
     path
 }
 
-/// Временный файл для записи `path`: рядом с ним, к имени дописано «.tmp».
-pub(super) fn tmp_path(path: &Path) -> PathBuf {
-    let mut name = path.file_name().unwrap_or_default().to_os_string();
-    name.push(".tmp");
-    path.with_file_name(name)
-}
-
 /// Атомарная запись: временный файл рядом с настоящим и с его правами, затем rename.
 /// Перед rename данные сбрасываются на диск: иначе после сбоя питания на месте
 /// конфига мог бы остаться пустой файл.
@@ -117,25 +111,77 @@ fn write_atomic(path: &Path, text: &str) -> Result<()> {
         fs::create_dir_all(dir).with_context(|| format!("не создаётся {}", dir.display()))?;
     }
     let perms = fs::metadata(&path).ok().map(|m| m.permissions());
-    let tmp = tmp_path(&path);
-    let _ = fs::remove_file(&tmp);
-    let written = (|| -> std::io::Result<()> {
-        let mut options = fs::OpenOptions::new();
-        options.write(true).create_new(true);
-        if let Some(perms) = &perms {
-            options.mode(perms.mode() & 0o777);
+    let mut options = fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    if let Some(perms) = &perms {
+        options.mode(perms.mode() & 0o777);
+    }
+    // У каждой записи свой временный файл; занятое имя просто пропускаем.
+    static NEXT_TEMP_ID: AtomicU64 = AtomicU64::new(0);
+    let (tmp, mut file) = loop {
+        let id = NEXT_TEMP_ID.fetch_add(1, Ordering::Relaxed);
+        let tmp = path.with_file_name(format!(".shiftfix-{}-{id}.tmp", std::process::id()));
+        if tmp == path {
+            continue;
         }
-        let mut file = options.open(&tmp)?;
+        match options.open(&tmp) {
+            Ok(file) => break (tmp, file),
+            Err(err) if err.kind() == ErrorKind::AlreadyExists => continue,
+            Err(err) => {
+                return Err(err).with_context(|| format!("не записывается {}", tmp.display()));
+            }
+        }
+    };
+    let written = (|| -> std::io::Result<()> {
         file.write_all(text.as_bytes())?;
         if let Some(perms) = perms {
             // Права при создании урезаются umask.
             file.set_permissions(perms)?;
         }
         file.sync_all()
-    })();
-    if let Err(err) = written {
+    })()
+    .with_context(|| format!("не записывается {}", tmp.display()));
+    let result = written.and_then(|()| {
+        fs::rename(&tmp, &path).with_context(|| format!("не записывается {}", path.display()))
+    });
+    if result.is_err() {
         let _ = fs::remove_file(&tmp);
-        return Err(err).with_context(|| format!("не записывается {}", tmp.display()));
     }
-    fs::rename(&tmp, &path).with_context(|| format!("не записывается {}", path.display()))
+    result
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{config::Settings, testutil::TempDir};
+
+    #[test]
+    fn save_preserves_existing_tmp_file() {
+        let dir = TempDir::new("config-existing-tmp");
+        let path = dir.join("config.toml");
+        let existing = dir.join("config.toml.tmp");
+        fs::write(&existing, "чужие данные").unwrap();
+
+        let settings = Settings {
+            double_tap_ms: 350,
+            ..Settings::default()
+        };
+        settings.save(&path).unwrap();
+
+        assert_eq!(Settings::load(&path).unwrap(), settings);
+        assert_eq!(fs::read_to_string(existing).unwrap(), "чужие данные");
+        assert_eq!(fs::read_dir(&*dir).unwrap().count(), 2);
+    }
+
+    #[test]
+    fn failed_rename_removes_temp_file() {
+        let dir = TempDir::new("config-rename-error");
+        let target = dir.join("config.toml");
+        fs::create_dir(&target).unwrap();
+
+        assert!(write_atomic(&target, DEFAULT_CONFIG).is_err());
+
+        assert!(target.is_dir());
+        assert_eq!(fs::read_dir(&*dir).unwrap().count(), 1);
+    }
 }

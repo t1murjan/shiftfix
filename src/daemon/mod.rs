@@ -318,7 +318,8 @@ impl Daemon {
     fn handle(&mut self, msg: Msg) -> bool {
         match msg {
             Msg::Input(Event::Key { key, value, ts }) => self.engine.key(key, value, ts),
-            Msg::Input(Event::Button { value, ts }) => self.engine.button(value, ts),
+            Msg::Input(Event::Button { value, ts, left }) => self.engine.button(value, ts, left),
+            Msg::Input(Event::Drag) => self.engine.drag(),
             Msg::Input(Event::Touch { device, value, ts }) => {
                 self.engine.touch(&device, value, ts);
             }

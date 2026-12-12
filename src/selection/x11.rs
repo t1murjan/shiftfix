@@ -6,6 +6,7 @@ use std::time::Duration;
 
 use anyhow::Result;
 use x11rb::connection::Connection as _;
+use x11rb::properties::WmClass;
 use x11rb::protocol::Event;
 use x11rb::protocol::xfixes::{ConnectionExt as _, SelectionEventMask};
 use x11rb::protocol::xproto::{AtomEnum, ConnectionExt as _, CreateWindowAux, WindowClass};
@@ -44,9 +45,30 @@ impl Clipboard for XClipboard {
     const TEXT: &str = "UTF8_STRING";
 
     fn types(&self) -> Option<Vec<String>> {
-        let data = self.read_from("clipboard", "TARGETS", Duration::from_secs(1))?;
+        let out = run(
+            &self.xclip,
+            &["-o", "-selection", "clipboard", "-t", "TARGETS"],
+            Duration::from_secs(1),
+        )
+        .ok()?;
+        if !out.ok {
+            if out.stderr != "Error: target TARGETS not available" {
+                return None;
+            }
+            // xclip возвращает ту же ошибку, если владелец не поддерживает TARGETS.
+            let x = connect().ok()?;
+            let atom = x
+                .conn
+                .intern_atom(true, b"CLIPBOARD")
+                .ok()?
+                .reply()
+                .ok()?
+                .atom;
+            let owner = x.conn.get_selection_owner(atom).ok()?.reply().ok()?.owner;
+            return (owner == x11rb::NONE).then(Vec::new);
+        }
         Some(
-            String::from_utf8_lossy(&data)
+            String::from_utf8_lossy(&out.stdout)
                 .lines()
                 .map(str::trim)
                 .filter(|l| !l.is_empty())
@@ -72,6 +94,36 @@ impl Clipboard for XClipboard {
     fn clear(&self) -> Result<()> {
         self.copy(b"", Self::TEXT)
     }
+}
+
+pub(super) fn active_window() -> Option<(u32, Option<WmClass>)> {
+    let x = connect().ok()?;
+    let active = x
+        .conn
+        .intern_atom(true, b"_NET_ACTIVE_WINDOW")
+        .ok()?
+        .reply()
+        .ok()?
+        .atom;
+    if active == x11rb::NONE {
+        return None;
+    }
+    let id = x
+        .conn
+        .get_property(false, x.root, active, AtomEnum::WINDOW, 0, 1)
+        .ok()?
+        .reply()
+        .ok()?
+        .value32()?
+        .next()?;
+    if id == x11rb::NONE {
+        return None;
+    }
+    let class = WmClass::get(&x.conn, id)
+        .ok()
+        .and_then(|cookie| cookie.reply().ok())
+        .flatten();
+    Some((id, class))
 }
 
 impl Selection for XClipboard {
