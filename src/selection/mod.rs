@@ -14,6 +14,7 @@ mod compat;
 pub(crate) mod wayland;
 pub mod x11;
 
+use std::hash::{DefaultHasher, Hash, Hasher};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use std::thread;
@@ -22,7 +23,7 @@ use std::time::{Duration, Instant};
 use anyhow::{Context, Result, bail};
 
 use crate::config::Config;
-use crate::engine::{Keys, Selection};
+use crate::engine::{Keys, Selection, TerminalInput};
 use crate::sys::wayland as compositor;
 use crate::sys::{env, paths, proc};
 use compat::{ActiveWindow, GuardedKeys, Terminal};
@@ -71,6 +72,7 @@ pub(crate) struct AutoSelection {
     wayland: WlClipboard,
     x11: XClipboard,
     target: Option<FixTarget>,
+    before_drag: Option<(Source, u64)>,
     notify: bool,
 }
 
@@ -128,6 +130,14 @@ impl AutoSelection {
         Ok(Some((text, terminal.is_some())))
     }
 
+    fn clipboard_text(&self, source: Source) -> Option<String> {
+        match source {
+            Source::Wayland => clipboard::plain_text(&self.wayland),
+            Source::X11 => clipboard::plain_text(&self.x11),
+            Source::None => None,
+        }
+    }
+
     fn result_source(&self) -> Source {
         self.target
             .as_ref()
@@ -141,7 +151,34 @@ impl AutoSelection {
     }
 }
 
+fn fingerprint(text: &str) -> u64 {
+    let mut hasher = DefaultHasher::new();
+    text.hash(&mut hasher);
+    hasher.finish()
+}
+
 impl Selection for AutoSelection {
+    fn terminal_input(&self) -> Option<TerminalInput> {
+        ActiveWindow::current()?.terminal_input()
+    }
+
+    fn before_drag(&mut self) {
+        // Не храним содержимое прежнего буфера обмена.
+        let source = self.active.get();
+        self.before_drag = self
+            .clipboard_text(source)
+            .map(|text| (source, fingerprint(&text)));
+    }
+
+    fn auto_copied_text(&mut self) -> Option<String> {
+        let (source, previous) = self.before_drag.take()?;
+        if source != self.active.get() {
+            return None;
+        }
+        let text = self.clipboard_text(source)?;
+        (!text.is_empty() && fingerprint(&text) != previous).then_some(text)
+    }
+
     fn read_primary(&mut self) -> Option<String> {
         self.primary(self.active.get())
     }
@@ -206,6 +243,7 @@ pub(crate) fn make(cfg: &Config, active: &Active) -> Option<Box<dyn Selection>> 
             wayland: WlClipboard::new(cfg, "wl-paste", "wl-copy"),
             x11: XClipboard::new(cfg, "xclip"),
             target: None,
+            before_drag: None,
             notify: cfg.notify,
         }) as Box<dyn Selection>
     })
@@ -419,6 +457,7 @@ mod tests {
             wayland: wayland::tests::clipboard(dir),
             x11: XClipboard::new(&Config::default(), "xclip"),
             target: None,
+            before_drag: None,
             notify: false,
         }
     }
@@ -490,6 +529,25 @@ mod tests {
             fs::read_to_string(dir.join("clip")).unwrap(),
             "прежний текст"
         );
+    }
+
+    #[test]
+    fn auto_copy_requires_a_fresh_change_on_the_same_clipboard() {
+        let dir = TempDir::new("selection-auto-copy");
+        let mut selection = selection(&dir);
+        fs::write(dir.join("clip.types"), clipboard::UTF8).unwrap();
+        let clip = dir.join("clip");
+        fs::write(&clip, "старый").unwrap();
+        selection.before_drag();
+        assert_eq!(selection.auto_copied_text(), None);
+        selection.before_drag();
+        fs::write(&clip, "новый").unwrap();
+        assert_eq!(selection.auto_copied_text().as_deref(), Some("новый"));
+        assert_eq!(selection.auto_copied_text(), None);
+        selection.before_drag();
+        selection.active.set(Source::None);
+        fs::write(&clip, "другой").unwrap();
+        assert_eq!(selection.auto_copied_text(), None);
     }
 
     #[test]

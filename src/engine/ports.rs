@@ -36,6 +36,20 @@ pub trait Backend {
     fn toggle(&mut self, keys: &mut dyn Keys) -> Result<()>;
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum TerminalApp {
+    Shell,
+    OpenCode,
+}
+
+/// Окно терминала и процесс, которому сейчас принадлежит ввод.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct TerminalInput {
+    pub window: u64,
+    pub pid: u32,
+    pub app: TerminalApp,
+}
+
 /// Выделенный текст и вставка.
 pub trait Selection {
     fn read_primary(&mut self) -> Option<String>;
@@ -63,6 +77,18 @@ pub trait Selection {
     /// Проверить, что после чтения выделения фокус остался в том же окне.
     fn check_focus(&self) -> Result<()> {
         Ok(())
+    }
+
+    fn terminal_input(&self) -> Option<TerminalInput> {
+        None
+    }
+
+    /// Перед выделением мышью внутри терминального редактора.
+    fn before_drag(&mut self) {}
+
+    /// Новый текст, скопированный самим редактором во время выделения.
+    fn auto_copied_text(&mut self) -> Option<String> {
+        None
     }
 
     fn paste(&mut self, text: &str, keys: &mut dyn Keys) -> Result<()>;

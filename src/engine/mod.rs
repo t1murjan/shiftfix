@@ -17,6 +17,7 @@ mod buffer;
 mod ports;
 mod report;
 mod taps;
+mod terminal;
 #[cfg(test)]
 mod tests;
 
@@ -29,7 +30,7 @@ use evdev::KeyCode;
 use log::{debug, error, info, warn};
 
 pub(crate) use ports::Hooks;
-pub use ports::{Backend, Keys, Selection};
+pub use ports::{Backend, Keys, Selection, TerminalApp, TerminalInput};
 pub use report::{Action, ActionKind, LayoutInfo};
 
 use crate::config::{Config, SelectionMethod};
@@ -37,6 +38,7 @@ use crate::keymap::{self, Keymap, Layout};
 use crate::keys::{Stroke, is_char, is_ctrl, is_modifier, is_nav, is_neutral, is_shift};
 use buffer::Buffer;
 use taps::Taps;
+use terminal::TerminalTracking;
 
 /// Вставку длиннее нельзя «прокрутить» повторным ⇧⇧.
 pub(crate) const SEGMENT_MAX: usize = 200;
@@ -84,6 +86,7 @@ pub(crate) struct Engine {
     /// Пользователь мог выделить текст мышью или сочетанием клавиш.
     selection_attempted: bool,
     mouse_selection: MouseSelection,
+    terminal: TerminalTracking,
     /// До этого времени события PRIMARY — эхо нашей вставки.
     selection_ignore_until: f64,
     /// Раскладка, в которой сейчас набираются буквы.
@@ -122,6 +125,7 @@ impl Engine {
             selection_valid: false,
             selection_attempted: false,
             mouse_selection: MouseSelection::default(),
+            terminal: TerminalTracking::default(),
             selection_ignore_until: 0.0,
             layout: None,
             layout_dirty: true,
@@ -141,6 +145,7 @@ impl Engine {
 
     pub(crate) fn set_selection(&mut self, selection: Option<Box<dyn Selection>>) {
         self.selection = selection;
+        self.terminal.clear();
         self.forget_selection();
     }
 
@@ -154,12 +159,14 @@ impl Engine {
         self.codes.clear(); // список прежнего переключателя
         self.info_cache = None;
         self.layout_dirty = true;
+        self.terminal.clear();
         self.reset("сменился переключатель раскладки");
     }
 
     pub(crate) fn set_keymap(&mut self, keymap: Keymap) {
         self.keymap = keymap;
         self.info_cache = None;
+        self.terminal.clear();
     }
 
     // Входящие события.
@@ -185,9 +192,16 @@ impl Engine {
             }
             // Автоповтор на Wayland делает само приложение со своей частотой:
             // сколько символов оно напечатало или стёрло — не узнать.
-            2 if self.enabled && (is_char(key) || key == KeyCode::KEY_BACKSPACE) => {
-                self.selection_attempted = false;
-                self.reset("автоповтор");
+            2 if self.enabled => {
+                if self.terminal.selected.is_some() {
+                    self.selection_attempted = false;
+                }
+                self.terminal.clear();
+                self.forget_terminal_position();
+                if is_char(key) || key == KeyCode::KEY_BACKSPACE {
+                    self.selection_attempted = false;
+                    self.reset("автоповтор");
+                }
             }
             _ => {}
         }
@@ -206,6 +220,7 @@ impl Engine {
         }
         match value {
             1 => {
+                self.capture_terminal_mouse(ts);
                 self.selection_valid = false;
                 self.selection_attempted = false;
                 self.mouse_selection.pressed_at = Some(ts);
@@ -219,6 +234,7 @@ impl Engine {
                 };
                 let long_press = ts - pressed > MOUSE_SELECT_HOLD;
                 let dragged = self.mouse_selection.dragged;
+                self.finish_terminal_mouse(ts, dragged);
                 let double_click = self
                     .mouse_selection
                     .last_click_at
@@ -306,15 +322,19 @@ impl Engine {
             return;
         }
         if is_modifier(key) {
+            self.terminal.clear();
             self.layout_dirty = true;
             return;
         }
         if is_neutral(key) {
+            self.terminal.clear();
             self.layout_dirty |= key == KeyCode::KEY_CAPSLOCK;
             return;
         }
         let extends_selection = held.shift && is_nav(key);
         if held.modifier {
+            self.terminal.selected = None;
+            self.forget_terminal_position();
             // Сохраняем выделение при копировании и Ctrl+Shift+стрелках.
             // Alt/Meta могут менять фокус; Ctrl+A пришлёт новое событие PRIMARY.
             let alt_or_meta = self.down.iter().any(|&k| is_modifier(k) && !is_ctrl(k));
@@ -331,35 +351,41 @@ impl Engine {
             return;
         }
         if is_char(key) {
-            self.typed(key, held.shift);
+            self.typed(key, held.shift, ts);
         } else if key == KeyCode::KEY_BACKSPACE {
             self.forget_selection();
             self.buf.pop();
         } else {
             // Стрелки, Home/End, Enter, Tab, Esc, Delete, F1…
             if extends_selection {
+                self.capture_terminal_navigation(key, ts);
                 self.note_selection_attempt();
             } else {
                 self.forget_selection();
             }
             self.reset("курсор сдвинулся");
+            self.note_terminal_cursor_key(key, !held.any);
             self.layout_dirty = true;
         }
     }
 
     fn release(&mut self, key: KeyCode, ts: f64) {
+        if self.terminal.navigation_released(key, ts) {
+            self.selection_attempted = false;
+        }
         if is_shift(key) {
             if self.taps.shift_released(ts, &self.cfg) {
-                self.trigger();
+                self.trigger(ts);
             }
         } else if self.taps.lone_mod_released(key) && !is_ctrl(key) {
             // Одиночный Alt открывает меню, Meta — лаунчер: фокус ушёл.
             self.forget_selection();
             self.reset("одиночный Alt/Meta");
+            self.forget_terminal_position();
         }
     }
 
-    fn typed(&mut self, key: KeyCode, shift: bool) {
+    fn typed(&mut self, key: KeyCode, shift: bool, ts: f64) {
         self.forget_selection();
         if key != KeyCode::KEY_SPACE && (self.layout_dirty || self.buf.at_word_start()) {
             self.layout = self.current_layout();
@@ -381,6 +407,7 @@ impl Engine {
             self.reset("мёртвая клавиша");
             return;
         }
+        self.track_terminal_typing(ts);
         self.buf.push(Stroke {
             key,
             shift,
@@ -393,6 +420,7 @@ impl Engine {
     fn forget(&mut self, why: &str) {
         self.taps.clear();
         self.layout_dirty = true;
+        self.forget_terminal_position();
         self.reset(why);
     }
 
@@ -400,6 +428,7 @@ impl Engine {
         self.selection_valid = false;
         self.selection_attempted = false;
         self.mouse_selection = MouseSelection::default();
+        self.terminal.selected = None;
     }
 
     fn note_selection_attempt(&mut self) {
@@ -414,6 +443,7 @@ impl Engine {
             debug!("буфер сброшен: {why}");
         }
         self.buf.clear();
+        self.terminal.clear_typed();
     }
 
     /// Дальше набор идёт в раскладке `layout`; `None` — какая включена,
@@ -432,7 +462,7 @@ impl Engine {
 
     // Исправление.
 
-    pub(crate) fn trigger(&mut self) {
+    pub(crate) fn trigger(&mut self, ts: f64) {
         self.mouse_selection.last_click_at = None;
         if let Some(reason) = (self.hooks.guard)() {
             info!("⇧⇧ пропущен: {reason}");
@@ -442,7 +472,7 @@ impl Engine {
         }
         let allow_copy = self.cfg.selection && self.selection_attempted && self.buf.is_empty();
         let result = if (self.selection_valid || allow_copy) && self.selection.is_some() {
-            self.fix_selection(allow_copy)
+            self.fix_selection(allow_copy, ts)
         } else if !self.buf.is_empty() {
             self.fix_word()
         } else {
@@ -480,6 +510,7 @@ impl Engine {
             return Ok(());
         }
         self.switch(target)?;
+        self.terminal.clear_typed();
         self.keys.backspace(count)?;
         self.keys.type_strokes(&self.buf.strokes()[start..])?;
         self.buf.retyped(start, target);
@@ -557,12 +588,32 @@ impl Engine {
         }
     }
 
-    fn fix_selection(&mut self, allow_copy: bool) -> Result<()> {
+    fn fix_selection(&mut self, allow_copy: bool, ts: f64) -> Result<()> {
         let primary_valid = self.selection_valid;
+        let terminal = self
+            .mouse_selection
+            .pressed_at
+            .is_none()
+            .then(|| self.terminal.take_selection(ts))
+            .flatten();
         self.forget_selection();
+        if !primary_valid
+            && let Some(candidate) = terminal.as_ref()
+            && candidate.input.app == TerminalApp::OpenCode
+        {
+            self.fix_opencode_selection(candidate)?;
+            return Ok(());
+        }
         let Some((text, copy_only)) = self.read_selection(primary_valid, allow_copy)? else {
             return Ok(());
         };
+        if copy_only
+            && let Some(candidate) = terminal.as_ref()
+            && candidate.input.app == TerminalApp::Shell
+            && self.fix_shell_selection(candidate, &text)?
+        {
+            return Ok(());
+        }
         self.codes = self.backend.layouts()?;
         let current = self.backend.current()?;
         let Some([(src, from), (tgt, to)]) = self.choose_layouts(&text, current) else {

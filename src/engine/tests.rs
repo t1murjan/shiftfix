@@ -21,6 +21,11 @@ struct World {
     selection_reads: Vec<(bool, bool)>,
     copy_only: bool,
     focus_changed: bool,
+    terminal: Option<TerminalInput>,
+    terminal_queries: Cell<usize>,
+    lose_terminal_on_switch: bool,
+    terminal_copy: Option<String>,
+    before_drag: Option<String>,
     caps: bool,
     known_layout: bool,
     /// Переключатель раскладки не отвечает.
@@ -98,6 +103,12 @@ impl Keys for FakeKeys {
     }
     fn combo(&mut self, keys: &[KeyCode]) -> Result<()> {
         let mut w = self.0.borrow_mut();
+        if keys == [KeyCode::KEY_END] {
+            w.cursor = w.text.len();
+            w.sel = None;
+            w.log.push("end".into());
+            return Ok(());
+        }
         w.log.push("combo".into());
         if keys == w.paste_keys.as_slice() {
             let clip = w.clipboard.clone();
@@ -105,8 +116,34 @@ impl Keys for FakeKeys {
         }
         Ok(())
     }
-    fn chord(&mut self, _: &[KeyCode], _: KeyCode, _: usize) -> Result<()> {
-        self.0.borrow_mut().log.push("chord".into());
+    fn chord(&mut self, hold: &[KeyCode], key: KeyCode, times: usize) -> Result<()> {
+        let mut w = self.0.borrow_mut();
+        if hold == [LS] && key == KeyCode::KEY_LEFT {
+            let end = w.cursor;
+            w.cursor = end.saturating_sub(times);
+            // OpenCode 1.19.6 захватывает символ справа при выделении влево
+            // из середины строки.
+            let end = end
+                + usize::from(
+                    end < w.text.len()
+                        && w.terminal.is_some_and(|t| t.app == TerminalApp::OpenCode),
+                );
+            w.sel = Some((w.cursor, end));
+            w.log.push(format!("select {times}"));
+        } else if hold == [LS] && key == KeyCode::KEY_RIGHT {
+            let start = w.cursor;
+            w.cursor = (start + times).min(w.text.len());
+            w.sel = Some((start, w.cursor));
+            w.log.push(format!("select right {times}"));
+        } else if hold.is_empty() && key == KeyCode::KEY_LEFT {
+            w.cursor = w.cursor.saturating_sub(times);
+            w.log.push(format!("left {times}"));
+        } else if hold.is_empty() && key == KeyCode::KEY_RIGHT {
+            w.cursor = (w.cursor + times).min(w.text.len());
+            w.log.push(format!("right {times}"));
+        } else {
+            w.log.push("chord".into());
+        }
         Ok(())
     }
 }
@@ -135,7 +172,11 @@ impl Backend for FakeBackend {
         Ok(w.known_layout.then_some(w.cur))
     }
     fn set(&mut self, index: usize, _keys: &mut dyn Keys) -> Result<()> {
-        self.world()?.cur = index;
+        let mut w = self.world()?;
+        w.cur = index;
+        if w.lose_terminal_on_switch {
+            w.terminal = None;
+        }
         Ok(())
     }
     fn toggle(&mut self, _keys: &mut dyn Keys) -> Result<()> {
@@ -167,8 +208,10 @@ impl Selection for FakeSelection {
         };
         let text = text.or_else(|| {
             if allow_copy {
-                w.sel
-                    .map(|(start, end)| w.text[start..end].iter().collect())
+                w.terminal_copy.clone().or_else(|| {
+                    w.sel
+                        .map(|(start, end)| w.text[start..end].iter().collect())
+                })
             } else {
                 None
             }
@@ -186,6 +229,23 @@ impl Selection for FakeSelection {
             bail!("фокус сменился");
         }
         Ok(())
+    }
+
+    fn terminal_input(&self) -> Option<TerminalInput> {
+        let w = self.0.borrow();
+        w.terminal_queries.set(w.terminal_queries.get() + 1);
+        w.terminal
+    }
+
+    fn before_drag(&mut self) {
+        let mut w = self.0.borrow_mut();
+        w.before_drag = Some(w.clipboard.clone());
+    }
+
+    fn auto_copied_text(&mut self) -> Option<String> {
+        let mut w = self.0.borrow_mut();
+        let before = w.before_drag.take()?;
+        (before != w.clipboard).then(|| w.clipboard.clone())
     }
 
     fn paste(&mut self, text: &str, keys: &mut dyn Keys) -> Result<()> {
@@ -234,6 +294,11 @@ impl Rig {
             selection_reads: Vec::new(),
             copy_only: false,
             focus_changed: false,
+            terminal: None,
+            terminal_queries: Cell::new(0),
+            lose_terminal_on_switch: false,
+            terminal_copy: None,
+            before_drag: None,
             caps: false,
             known_layout,
             backend_down: false,
@@ -367,6 +432,14 @@ impl Rig {
         self.eng.drag();
         self.t += 0.05;
         self.eng.button(0, self.t, true);
+    }
+
+    fn terminal(&mut self, app: TerminalApp) {
+        self.w.borrow_mut().terminal = Some(TerminalInput {
+            window: 4,
+            pid: 12,
+            app,
+        });
     }
 
     fn text(&self) -> String {
@@ -917,6 +990,282 @@ fn selection_copy_only_skips_replacement_layout_switch_and_undo() {
     r.assert_shows("Ghbdtn", 0);
     assert_eq!(r.eng.actions().len(), 1);
     assert_eq!(r.emitted(), 0);
+}
+
+#[test]
+fn shell_retypes_only_matching_recent_input_from_primary_or_copy() {
+    for primary in [true, false] {
+        let mut r = Rig::new();
+        r.terminal(TerminalApp::Shell);
+        r.type_text("echo ghbdtn");
+        r.drag_mouse();
+        {
+            let mut w = r.w.borrow_mut();
+            w.copy_only = true;
+            if primary {
+                w.primary = Some("ghbdtn".into());
+            } else {
+                w.terminal_copy = Some("ghbdtn".into());
+            }
+        }
+        if primary {
+            r.eng.primary_changed(6);
+        }
+        r.shift2();
+
+        r.assert_shows("echo привет", 1);
+        assert_eq!(r.w.borrow().log, ["bs 6", "type 6"]);
+        assert_eq!(r.w.borrow().clipboard, "OLD");
+    }
+}
+
+#[test]
+fn shell_keeps_copy_only_for_output_or_old_input() {
+    for (text, delay, converted) in [("vbh", 0.0, "мир"), ("ghbdtn", 8.0, "привет")] {
+        let mut r = Rig::new();
+        r.terminal(TerminalApp::Shell);
+        r.type_text("echo ghbdtn");
+        r.t += delay;
+        r.drag_mouse();
+        r.w.borrow_mut().primary = Some(text.into());
+        r.w.borrow_mut().copy_only = true;
+        r.eng.primary_changed(text.len());
+        r.shift2();
+
+        r.assert_shows("echo ghbdtn", 0);
+        assert_eq!(r.w.borrow().clipboard, converted);
+        assert_eq!(r.emitted(), 0);
+    }
+}
+
+#[test]
+fn shell_accepts_path_punctuation_and_russian_letter_on_comma_key() {
+    let mut r = Rig::new();
+    r.terminal(TerminalApp::Shell);
+    r.w.borrow_mut().cur = 1;
+    r.type_text("./б");
+    r.drag_mouse();
+    r.w.borrow_mut().copy_only = true;
+    r.w.borrow_mut().primary = Some("б".into());
+    r.eng.primary_changed("б".len());
+    r.shift2();
+
+    r.assert_shows("./,", 0);
+    assert_eq!(r.w.borrow().log, ["bs 1", "type 1"]);
+}
+
+#[test]
+fn opencode_retypes_keyboard_selection_without_copying() {
+    let mut r = Rig::new();
+    r.terminal(TerminalApp::OpenCode);
+    r.type_text("abc ghbdtn");
+    for _ in 0..6 {
+        r.press_with(&[LS], KeyCode::KEY_LEFT);
+    }
+    r.w.borrow_mut().sel = Some((4, 10));
+    r.shift2();
+
+    r.assert_shows("abc привет", 1);
+    assert_eq!(r.w.borrow().log, ["type 6"]);
+    assert!(r.w.borrow().selection_reads.is_empty());
+
+    r.type_text(" руддщ");
+    for _ in 0..5 {
+        r.press_with(&[LS], KeyCode::KEY_LEFT);
+    }
+    let end = r.w.borrow().text.len();
+    r.w.borrow_mut().sel = Some((end - 5, end));
+    r.shift2();
+
+    r.assert_shows("abc привет hello", 0);
+    assert_eq!(r.w.borrow().log, ["type 6", "type 5"]);
+    assert!(r.w.borrow().selection_reads.is_empty());
+}
+
+#[test]
+fn opencode_does_not_replace_native_left_selection_from_inside_line() {
+    let mut r = Rig::new();
+    r.terminal(TerminalApp::OpenCode);
+    r.w.borrow_mut().set_text("keep");
+    r.press(KeyCode::KEY_HOME);
+    r.w.borrow_mut().cursor = 0;
+    r.type_text("ghbdtn");
+    r.press_with(&[LS], KeyCode::KEY_LEFT);
+    r.w.borrow_mut().sel = Some((5, 7)); // OpenCode захватил и первый символ справа.
+    r.shift2();
+
+    r.assert_shows("ghbdtnkeep", 0);
+    assert_eq!(r.emitted(), 0);
+    assert!(r.w.borrow().selection_reads.is_empty());
+}
+
+#[test]
+fn opencode_shift_home_reselects_only_known_input() {
+    let mut r = Rig::new();
+    r.terminal(TerminalApp::OpenCode);
+    r.press(KeyCode::KEY_ENTER);
+    r.w.borrow_mut().set_text("keep ");
+    r.type_text("ghbdtn");
+    r.press_with(&[LS], KeyCode::KEY_HOME);
+    r.w.borrow_mut().sel = Some((0, 11));
+    r.shift2();
+
+    r.assert_shows("keep привет", 1);
+    assert_eq!(r.w.borrow().log, ["end", "select 6", "type 6"]);
+    assert!(r.w.borrow().selection_reads.is_empty());
+}
+
+#[test]
+fn opencode_reselects_dragged_suffix_only_when_autocopy_matches() {
+    for (copied, matches) in [("ghbdtn", true), ("vbh", false), ("OLD", false)] {
+        let mut r = Rig::new();
+        r.terminal(TerminalApp::OpenCode);
+        r.type_text("abc ghbdtn");
+        r.drag_mouse();
+        r.w.borrow_mut().clipboard = copied.into();
+        r.w.borrow_mut().cursor = 1;
+        r.shift2();
+
+        if matches {
+            r.assert_shows("abc привет", 1);
+            assert_eq!(r.w.borrow().log, ["end", "select 6", "type 6"]);
+        } else {
+            r.assert_shows("abc ghbdtn", 0);
+            assert_eq!(r.emitted(), 0);
+        }
+        assert_eq!(r.w.borrow().clipboard, copied);
+        assert!(r.w.borrow().selection_reads.is_empty());
+    }
+}
+
+#[test]
+fn opencode_mouse_accepts_new_process_launched_from_shell() {
+    let mut r = Rig::new();
+    r.terminal(TerminalApp::Shell);
+    r.type_text("opencode");
+    r.press(KeyCode::KEY_ENTER);
+    {
+        let mut w = r.w.borrow_mut();
+        w.terminal = Some(TerminalInput {
+            window: 4,
+            pid: 13,
+            app: TerminalApp::OpenCode,
+        });
+        w.set_text("");
+    }
+    r.type_text("ghbdtn");
+    r.drag_mouse();
+    r.w.borrow_mut().clipboard = "ghbdtn".into();
+    r.shift2();
+
+    r.assert_shows("привет", 1);
+    assert_eq!(r.w.borrow().log, ["end", "select 6", "type 6"]);
+}
+
+#[test]
+fn opencode_mouse_ignores_navigation_in_other_apps() {
+    let mut r = Rig::new();
+    r.click();
+    r.press_with(&[KeyCode::KEY_LEFTCTRL], KeyCode::KEY_A);
+    r.click();
+    r.press(KeyCode::KEY_HOME);
+    assert_eq!(r.w.borrow().terminal_queries.get(), 1);
+
+    r.terminal(TerminalApp::OpenCode);
+    r.type_text("ghbdtn");
+    r.drag_mouse();
+    r.w.borrow_mut().clipboard = "ghbdtn".into();
+    r.shift2();
+
+    r.assert_shows("привет", 1);
+}
+
+#[test]
+fn terminal_mouse_corrects_unique_inner_span_and_restores_cursor() {
+    for app in [TerminalApp::Shell, TerminalApp::OpenCode] {
+        let mut r = Rig::new();
+        r.terminal(app);
+        r.type_text("aa ghbdtn");
+        r.drag_mouse();
+        match app {
+            TerminalApp::Shell => {
+                r.w.borrow_mut().copy_only = true;
+                r.w.borrow_mut().primary = Some("ghbdt".into());
+                r.eng.primary_changed(5);
+            }
+            TerminalApp::OpenCode => {
+                r.w.borrow_mut().clipboard = "ghbdt".into();
+                r.w.borrow_mut().cursor = 0;
+            }
+        }
+        r.shift2();
+
+        r.assert_shows("aa привеn", 1);
+        assert_eq!(r.w.borrow().cursor, 9);
+        let expected: &[&str] = match app {
+            TerminalApp::Shell => &["left 1", "bs 5", "type 5", "right 1"],
+            TerminalApp::OpenCode => &["end", "left 6", "select right 5", "type 5", "right 1"],
+        };
+        assert_eq!(r.w.borrow().log, expected);
+    }
+}
+
+#[test]
+fn terminal_mouse_skips_ambiguous_match_and_unknown_opencode_cursor() {
+    let mut r = Rig::new();
+    r.terminal(TerminalApp::Shell);
+    r.type_text("ghbdt ghbdtn");
+    r.drag_mouse();
+    r.w.borrow_mut().copy_only = true;
+    r.w.borrow_mut().primary = Some("ghbdt".into());
+    r.eng.primary_changed(5);
+    r.shift2();
+    r.assert_shows("ghbdt ghbdtn", 0);
+    assert_eq!(r.w.borrow().clipboard, "приве");
+    assert_eq!(r.emitted(), 0);
+
+    let mut r = Rig::new();
+    r.terminal(TerminalApp::OpenCode);
+    r.w.borrow_mut().set_text("other");
+    r.press(KeyCode::KEY_HOME);
+    r.w.borrow_mut().cursor = 0;
+    r.type_text("ghbdtn ");
+    r.drag_mouse();
+    r.w.borrow_mut().clipboard = "ghbdt".into();
+    r.shift2();
+    r.assert_shows("ghbdtn other", 0);
+    assert_eq!(r.emitted(), 0);
+}
+
+#[test]
+fn opencode_skips_repeated_navigation_and_changed_terminal() {
+    for scenario in 0..4 {
+        let mut r = Rig::new();
+        r.terminal(TerminalApp::OpenCode);
+        r.type_text("ghbdtn");
+        r.ev(LS, 1, 0.04);
+        r.ev(KeyCode::KEY_LEFT, 1, 0.04);
+        if scenario == 0 {
+            r.ev(KeyCode::KEY_LEFT, 2, 0.04);
+        }
+        r.ev(KeyCode::KEY_LEFT, 0, if scenario == 1 { 0.3 } else { 0.04 });
+        r.ev(LS, 0, 0.04);
+        if scenario == 2 {
+            r.w.borrow_mut().terminal.as_mut().unwrap().pid += 1;
+        }
+        if scenario == 3 {
+            r.w.borrow_mut().lose_terminal_on_switch = true;
+        }
+        r.w.borrow_mut().sel = Some((5, 6));
+        r.shift2();
+
+        assert_eq!(r.text(), "ghbdtn", "сценарий {scenario}");
+        assert_eq!(r.emitted(), 0, "сценарий {scenario}");
+        assert!(
+            r.w.borrow().selection_reads.is_empty(),
+            "сценарий {scenario}"
+        );
+    }
 }
 
 #[test]

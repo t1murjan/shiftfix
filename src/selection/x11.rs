@@ -15,7 +15,7 @@ use super::clipboard::{Clipboard, Paste, UTF8};
 use crate::config::Config;
 use crate::engine::{Keys, Selection};
 use crate::sys::proc::{TIMEOUT, feed, run};
-use crate::sys::x11::connect;
+use crate::sys::x11::{XConn, connect};
 
 pub(crate) struct XClipboard {
     paste: Paste,
@@ -98,6 +98,15 @@ impl Clipboard for XClipboard {
 
 pub(super) fn active_window() -> Option<(u32, Option<WmClass>)> {
     let x = connect().ok()?;
+    let id = active_window_id(&x)?;
+    let class = WmClass::get(&x.conn, id)
+        .ok()
+        .and_then(|cookie| cookie.reply().ok())
+        .flatten();
+    Some((id, class))
+}
+
+fn active_window_id(x: &XConn) -> Option<u32> {
     let active = x
         .conn
         .intern_atom(true, b"_NET_ACTIVE_WINDOW")
@@ -116,14 +125,35 @@ pub(super) fn active_window() -> Option<(u32, Option<WmClass>)> {
         .ok()?
         .value32()?
         .next()?;
-    if id == x11rb::NONE {
+    (id != x11rb::NONE).then_some(id)
+}
+
+pub(super) fn active_window_pid(id: u32) -> Option<u32> {
+    let x = connect().ok()?;
+    if active_window_id(&x)? != id {
         return None;
     }
-    let class = WmClass::get(&x.conn, id)
-        .ok()
-        .and_then(|cookie| cookie.reply().ok())
-        .flatten();
-    Some((id, class))
+    let prop = x
+        .conn
+        .intern_atom(true, b"_NET_WM_PID")
+        .ok()?
+        .reply()
+        .ok()?
+        .atom;
+    if prop == x11rb::NONE {
+        return None;
+    }
+    let reply = x
+        .conn
+        .get_property(false, id, prop, AtomEnum::CARDINAL, 0, 1)
+        .ok()?
+        .reply()
+        .ok()?;
+    if reply.bytes_after != 0 {
+        return None;
+    }
+    let pid = reply.value32()?.next()?;
+    (pid != 0).then_some(pid)
 }
 
 impl Selection for XClipboard {

@@ -31,6 +31,10 @@ impl Buffer {
         self.segment
     }
 
+    pub(super) fn is_cut(&self) -> bool {
+        self.cut
+    }
+
     /// Следующая буква начнёт слово: буфер пуст или кончается пробелом.
     pub(super) fn at_word_start(&self) -> bool {
         self.strokes
