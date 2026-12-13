@@ -4,6 +4,7 @@
 //! разобранные и проверенные значения (по ним работает служба).
 
 mod file;
+pub(crate) use file::write_atomic;
 #[cfg(test)]
 mod tests;
 mod theme;

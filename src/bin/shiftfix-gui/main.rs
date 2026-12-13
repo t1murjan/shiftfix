@@ -13,7 +13,6 @@ mod link;
 mod pages;
 mod placement;
 mod popup;
-mod portal;
 #[cfg(test)]
 mod testutil;
 mod theme;
@@ -21,12 +20,12 @@ mod toast;
 mod update;
 mod widgets;
 
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use anyhow::{Result, bail};
 use eframe::egui;
 use shiftfix::config::ThemeMode;
+use shiftfix::portal;
 use shiftfix::sys::proc;
 
 const USAGE: &str = "\
@@ -178,13 +177,8 @@ fn launch(
 
     // Портал отвечает не сразу: спрашиваем, пока создаётся окно.
     let system = theme::SystemWatch::start();
-    let icon = egui::IconData {
-        rgba: shiftfix::icon::rgba(128, true),
-        width: 128,
-        height: 128,
-    };
     let options = eframe::NativeOptions {
-        viewport: viewport.with_icon(Arc::new(icon)),
+        viewport,
         ..Default::default()
     };
     let result = eframe::run_native(

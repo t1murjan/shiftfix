@@ -484,6 +484,13 @@ plan_files() {
             exit 1
             ;;
         esac
+        # Служба перекрашивает SVG. Повторная установка без перезапуска
+        # службы не должна возвращать ему исходный градиент.
+        if [[ ${ROLES[i]} == icon && ${FILES[i]##*/} == shiftfix.svg &&
+            -f ${FILES[i]} && ! -L ${FILES[i]} ]] &&
+            [[ $(head -n 1 "${FILES[i]}") == '<!-- shiftfix: generated icon -->' ]]; then
+            continue
+        fi
         # Ссылка (например, на target/release) — тоже замена: иначе сравнили бы сборку саму с собой.
         if [[ -L ${FILES[i]} ]] || ! same_file "${srcs[i]}" "${FILES[i]}" ||
             { ((perms[i] == 755)) && [[ ! -x ${FILES[i]} ]]; }; then

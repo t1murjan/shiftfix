@@ -4,39 +4,9 @@
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock, PoisonError};
 use std::time::{Duration, Instant};
 
-use eframe::egui::{self, Color32};
+use eframe::egui;
 
 use crate::portal::{self, PortalState, Scheme};
-
-/// Что сообщила система (XDG Desktop Portal). По умолчанию — ничего:
-/// портал не ответил, недоступен или не знает этих ключей.
-#[derive(Clone, Copy, Debug, Default, PartialEq)]
-pub struct System {
-    /// color-scheme: `Some(true)` — тёмная, `Some(false)` — светлая,
-    /// `None` — предпочтения нет.
-    pub dark: Option<bool>,
-    /// accent-color, если система его сообщает.
-    pub accent: Option<Color32>,
-}
-
-/// Пока портал не ответил (или недоступен), цвета — как без портала:
-/// тёмная тема и свой акцент. Чем «ещё не ответил» отличается от
-/// «недоступен», окно узнаёт из `SystemNote`.
-impl From<&PortalState> for System {
-    fn from(state: &PortalState) -> System {
-        let PortalState::Ready(a) = state else {
-            return System::default();
-        };
-        System {
-            dark: a.scheme.and_then(|scheme| match scheme {
-                Scheme::Dark => Some(true),
-                Scheme::Light => Some(false),
-                Scheme::NoPreference => None,
-            }),
-            accent: a.accent.map(|[r, g, b]| Color32::from_rgb(r, g, b)),
-        }
-    }
-}
 
 /// Сколько окно при запуске ждёт первый ответ портала, чтобы не мигнуть
 /// тёмной темой. Дольше — открываемся тёмными, тема сменится на лету.

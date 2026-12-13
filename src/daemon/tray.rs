@@ -19,6 +19,7 @@ struct ShiftTray {
     tx: Sender<Msg>,
     enabled: bool,
     layouts: String,
+    palette: crate::theme::Palette,
     /// Панель с треем сейчас есть (её может не быть при входе — служба стартует раньше).
     visible: Arc<AtomicBool>,
 }
@@ -52,23 +53,15 @@ impl Tray for ShiftTray {
         "shiftfix".into()
     }
 
-    fn icon_name(&self) -> String {
-        if self.enabled {
-            "shiftfix"
-        } else {
-            "shiftfix-paused"
-        }
-        .into()
-    }
-
     fn icon_pixmap(&self) -> Vec<Icon> {
-        // Если тема не знает «shiftfix», панель возьмёт эти картинки.
+        // Пустой IconName: статичный SVG не должен перекрывать цвета темы.
+        let colors = icon::Colors::from_palette(&self.palette, self.enabled);
         [22, 32, 48, 64]
             .into_iter()
             .map(|size| Icon {
                 width: size,
                 height: size,
-                data: icon::argb(size as u32, self.enabled),
+                data: icon::argb(size as u32, colors),
             })
             .collect()
     }
@@ -154,12 +147,17 @@ pub(crate) struct TrayIcon {
 }
 
 impl TrayIcon {
-    pub fn spawn(tx: Sender<Msg>, enabled: bool) -> Option<TrayIcon> {
+    pub fn spawn(
+        tx: Sender<Msg>,
+        enabled: bool,
+        palette: crate::theme::Palette,
+    ) -> Option<TrayIcon> {
         let visible = Arc::new(AtomicBool::new(true));
         let tray = ShiftTray {
             tx,
             enabled,
             layouts: String::new(),
+            palette,
             visible: visible.clone(),
         };
         // При входе служба часто стартует раньше панели: не сдаваться, а ждать её.
@@ -182,6 +180,10 @@ impl TrayIcon {
         self.visible.load(Ordering::Relaxed)
     }
 
+    pub(crate) fn set_palette(&self, palette: crate::theme::Palette) {
+        self.handle.update(move |tray| tray.palette = palette);
+    }
+
     pub(crate) fn update(&self, enabled: bool, layouts: &str) {
         let layouts = layouts.to_owned();
         self.handle.update(move |tray| {
@@ -194,5 +196,81 @@ impl TrayIcon {
 impl Drop for TrayIcon {
     fn drop(&mut self) {
         let _ = self.handle.shutdown();
+    }
+}
+
+/// Окно сохраняет тему отдельно, без перезагрузки движка. Следим за
+/// заменой конфига и сигналами портала вне потока обработки клавиш.
+pub(super) fn watch_theme(path: std::path::PathBuf, tx: Sender<Msg>) {
+    use crate::{config::ThemeSettings, portal, theme};
+    use std::{sync::mpsc, time::Duration};
+
+    let (notify, changes) = mpsc::channel();
+    let writer = notify.clone();
+    if let Err(err) = portal::spawn(None, move |state| {
+        let _ = writer.send(theme::System::from(&state));
+    }) {
+        warn!("портал настроек: {err}");
+    }
+    let result = std::thread::Builder::new()
+        .name("icon-theme".into())
+        .spawn(move || {
+            // Без портала канал остаётся открытым, чтобы recv_timeout ждал.
+            let _keep_alive = notify;
+            let mut settings = ThemeSettings::default();
+            let mut system = theme::System::default();
+            let mut last = None;
+            let mut stamp = None;
+            loop {
+                let modified = path.metadata().and_then(|m| m.modified()).ok();
+                if stamp != Some(modified) {
+                    stamp = Some(modified);
+                    if let Ok(t) = ThemeSettings::load(&path) {
+                        settings = t;
+                    }
+                }
+                let palette = theme::resolve(&settings, &system, None);
+                if last != Some(palette) {
+                    if tx.send(Msg::Palette(palette)).is_err() {
+                        break;
+                    }
+                    icon::update_launcher(&palette);
+                    last = Some(palette);
+                }
+                if let Ok(next) = changes.recv_timeout(Duration::from_secs(1)) {
+                    system = next;
+                }
+            }
+        });
+    if let Err(err) = result {
+        warn!("тема значка: {err}");
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn tray_publishes_palette_pixels_without_a_static_name() {
+        let def = crate::theme::find("nord");
+        let mut tray = ShiftTray {
+            tx: std::sync::mpsc::channel().0,
+            enabled: true,
+            layouts: String::new(),
+            palette: def.light,
+            visible: Arc::new(AtomicBool::new(true)),
+        };
+        assert!(tray.icon_name().is_empty());
+        let light = tray.icon_pixmap();
+        tray.palette = def.dark;
+        let dark = tray.icon_pixmap();
+        tray.enabled = false;
+        let paused = tray.icon_pixmap();
+        assert_eq!(light.len(), 4);
+        for ((a, b), c) in light.iter().zip(dark).zip(paused) {
+            assert_ne!(a.data, b.data);
+            assert_ne!(b.data, c.data);
+        }
     }
 }

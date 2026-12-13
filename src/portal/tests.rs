@@ -3,7 +3,7 @@ use std::sync::mpsc::{self, Receiver};
 use zbus::zvariant::Structure;
 
 use super::*;
-use crate::testutil::{Bus, skip};
+use crate::testutil::{TestBus as Bus, skip};
 
 fn accent_value(r: f64, g: f64, b: f64) -> Value<'static> {
     Value::Structure(Structure::from((r, g, b)))

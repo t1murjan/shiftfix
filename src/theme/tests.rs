@@ -1,4 +1,4 @@
-use shiftfix::config::{ThemeMode, ThemeSettings};
+use crate::config::{ThemeMode, ThemeSettings};
 
 use super::*;
 use crate::portal::{PortalState, Scheme};

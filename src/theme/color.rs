@@ -24,7 +24,7 @@ pub fn on_accent(c: Color32) -> Color32 {
 
 /// Чёрный или белый для надписей на градиенте `from → to`: у кого худший
 /// из двух контрастов выше.
-fn best_on(from: Color32, to: Color32) -> Color32 {
+pub(crate) fn best_on(from: Color32, to: Color32) -> Color32 {
     let worst = |ink| contrast(ink, from).min(contrast(ink, to));
     if worst(BLACK) >= worst(WHITE) {
         BLACK

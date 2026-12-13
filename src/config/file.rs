@@ -102,7 +102,7 @@ fn real_path(path: &Path) -> PathBuf {
 /// Атомарная запись: временный файл рядом с настоящим и с его правами, затем rename.
 /// Перед rename данные сбрасываются на диск: иначе после сбоя питания на месте
 /// конфига мог бы остаться пустой файл.
-fn write_atomic(path: &Path, text: &str) -> Result<()> {
+pub(crate) fn write_atomic(path: &Path, text: &str) -> Result<()> {
     use std::io::Write;
     use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 

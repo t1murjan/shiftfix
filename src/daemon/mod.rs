@@ -38,6 +38,7 @@ pub(crate) enum Msg {
     /// От слежения за выделением (`selection`).
     Selection(selection::Event),
     Keymap(Keymap),
+    Palette(crate::theme::Palette),
     TogglePause,
     Reload,
     Quit,
@@ -75,6 +76,7 @@ struct Daemon {
     engine: Engine,
     registry: Arc<Registry>,
     tray: Option<TrayIcon>,
+    palette: crate::theme::Palette,
     /// Что сейчас в трее: работает ли служба и раскладки в подсказке.
     tray_shown: Option<(bool, String)>,
     tx: Sender<Msg>,
@@ -114,6 +116,7 @@ pub fn run(path: PathBuf, cfg: Config) -> Result<()> {
             guard: Box::new(move || session::blocked(&mut logind)),
         },
     );
+    tray::watch_theme(path.clone(), tx.clone());
     let mut daemon = Daemon::new(path, cfg, engine, registry, tx, selection_active);
     daemon.apply_side_effects();
     let layouts = daemon.engine.layout_info();
@@ -179,6 +182,7 @@ impl Daemon {
             engine,
             registry,
             tray: None,
+            palette: crate::theme::find("breeze").dark,
             tray_shown: None,
             tx,
             selection: Err("запускается".into()),
@@ -190,7 +194,7 @@ impl Daemon {
     /// Трей и слежение за PRIMARY — по текущему конфигу.
     fn apply_side_effects(&mut self) {
         if self.cfg.tray && self.tray.is_none() {
-            self.tray = TrayIcon::spawn(self.tx.clone(), self.engine.enabled());
+            self.tray = TrayIcon::spawn(self.tx.clone(), self.engine.enabled(), self.palette);
             self.tray_shown = None;
         } else if !self.cfg.tray {
             self.tray = None;
@@ -341,6 +345,12 @@ impl Daemon {
             Msg::Keymap(keymap) => {
                 self.engine.set_keymap(keymap);
                 self.update_tray();
+            }
+            Msg::Palette(palette) => {
+                self.palette = palette;
+                if let Some(tray) = &self.tray {
+                    tray.set_palette(palette);
+                }
             }
             Msg::TogglePause => self.toggle(),
             Msg::Reload => {

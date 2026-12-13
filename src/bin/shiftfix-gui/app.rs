@@ -99,6 +99,7 @@ pub struct App {
     /// Новая версия в папке с исходниками и запуск обновления.
     pub update: Update,
     logo: TextureHandle,
+    logo_colors: Option<shiftfix::icon::Colors>,
     /// Тема окна: портал, применённая палитра, отложенная запись.
     pub theme: theme::ThemeState,
     /// Вкладки из `--page` повторных запусков, пока окно открыто.
@@ -115,9 +116,11 @@ impl App {
     ) -> App {
         let ctx = &cc.egui_ctx;
         let (toasts, toast_tx) = Toasts::new();
-        let logo_image =
-            egui::ColorImage::from_rgba_unmultiplied([96, 96], &shiftfix::icon::rgba(96, true));
-        let logo = ctx.load_texture("logo", logo_image, TextureOptions::LINEAR);
+        let logo = ctx.load_texture(
+            "logo",
+            egui::ColorImage::filled([1, 1], egui::Color32::TRANSPARENT),
+            TextureOptions::LINEAR,
+        );
         let mut settings = SettingsEdit::load(config::default_path());
         let link = Link::start(ctx, toast_tx, settings.path().to_owned());
         let mut theme = settings.current.theme.clone();
@@ -139,6 +142,7 @@ impl App {
             check: Check::default(),
             update,
             logo,
+            logo_colors: None,
             raised,
         }
     }
@@ -179,6 +183,21 @@ impl App {
         self.snap = self.link.snapshot();
         self.toasts.receive();
         let p = self.theme.apply(ctx, &self.settings.current.theme);
+        let colors = shiftfix::icon::Colors::from_palette(&p, true);
+        if self.logo_colors != Some(colors) {
+            let rgba = shiftfix::icon::rgba(96, colors);
+            self.logo.set(
+                egui::ColorImage::from_rgba_unmultiplied([96, 96], &rgba),
+                TextureOptions::LINEAR,
+            );
+            let icon = egui::IconData {
+                rgba,
+                width: 96,
+                height: 96,
+            };
+            ctx.send_viewport_cmd(egui::ViewportCommand::Icon(Some(icon.into())));
+            self.logo_colors = Some(colors);
+        }
         if self.theme.time_to_save(ctx) {
             self.save_theme();
         }
