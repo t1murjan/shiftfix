@@ -21,6 +21,10 @@ struct World {
     selection_reads: Vec<(bool, bool)>,
     copy_only: bool,
     focus_changed: bool,
+    word_focus: Option<String>,
+    word_focus_queries: Cell<usize>,
+    lose_word_focus_on_switch: bool,
+    lose_word_focus_on_backspace: bool,
     terminal: Option<TerminalInput>,
     terminal_queries: Cell<usize>,
     lose_terminal_on_switch: bool,
@@ -39,6 +43,15 @@ struct World {
 }
 
 impl World {
+    fn word_matches(&self, focus: &str, expected: &str, boundary: bool) -> bool {
+        let before: String = self.text[..self.cursor].iter().collect();
+        self.word_focus.as_deref() == Some(focus)
+            && self.sel.is_none()
+            && before.strip_suffix(expected).is_some_and(|prefix| {
+                !boundary || prefix.chars().next_back().is_none_or(char::is_whitespace)
+            })
+    }
+
     fn text(&self) -> String {
         self.text.iter().collect()
     }
@@ -93,6 +106,9 @@ impl Keys for FakeKeys {
         let mut w = self.0.borrow_mut();
         w.log.push(format!("bs {count}"));
         (0..count).for_each(|_| w.backspace());
+        if w.lose_word_focus_on_backspace {
+            w.word_focus = Some("чужое поле".into());
+        }
         Ok(())
     }
     fn type_strokes(&mut self, strokes: &[Stroke]) -> Result<()> {
@@ -176,6 +192,9 @@ impl Backend for FakeBackend {
         w.cur = index;
         if w.lose_terminal_on_switch {
             w.terminal = None;
+        }
+        if w.lose_word_focus_on_switch {
+            w.word_focus = Some("чужое поле".into());
         }
         Ok(())
     }
@@ -294,6 +313,10 @@ impl Rig {
             selection_reads: Vec::new(),
             copy_only: false,
             focus_changed: false,
+            word_focus: None,
+            word_focus_queries: Cell::new(0),
+            lose_word_focus_on_switch: false,
+            lose_word_focus_on_backspace: false,
             terminal: None,
             terminal_queries: Cell::new(0),
             lose_terminal_on_switch: false,
@@ -309,6 +332,7 @@ impl Rig {
         }));
         let clock = Rc::new(Cell::new(100.0));
         let (cw, ck, gw) = (w.clone(), clock.clone(), w.clone());
+        let (focus, cached, matches, suffix) = (w.clone(), w.clone(), w.clone(), w.clone());
         let eng = Engine::new(
             cfg,
             Box::new(FakeBackend(w.clone())),
@@ -318,6 +342,18 @@ impl Rig {
                 caps_on: Box::new(move || cw.borrow().caps),
                 clock: Box::new(move || ck.get()),
                 guard: Box::new(move || gw.borrow().inactive.then(|| "сеанс неактивен".into())),
+                word_focus: Box::new(move || {
+                    let w = focus.borrow();
+                    w.word_focus_queries.set(w.word_focus_queries.get() + 1);
+                    w.word_focus.clone()
+                }),
+                word_focus_cached: Box::new(move || cached.borrow().word_focus.clone()),
+                word_matches: Box::new(move |focus, expected| {
+                    matches.borrow().word_matches(focus, expected, true)
+                }),
+                word_suffix_matches: Box::new(move |focus, expected| {
+                    suffix.borrow().word_matches(focus, expected, false)
+                }),
             },
         );
         let mut r = Rig {
@@ -377,6 +413,16 @@ impl Rig {
             w.render.get(&name).map(|s| s.to_string()).unwrap_or(name)
         };
         self.type_as(text, &name);
+    }
+
+    fn focus_word_field(&mut self, name: &str, text: &str) {
+        let mut w = self.w.borrow_mut();
+        w.word_focus = Some(name.into());
+        w.set_text(text);
+    }
+
+    fn alt_tab(&mut self) {
+        self.press_with(&[KeyCode::KEY_LEFTALT], KeyCode::KEY_TAB);
     }
 
     fn shift2_timed(&mut self, hold: f64, gap: f64) {
@@ -810,6 +856,243 @@ fn cursor_moves_and_shortcuts_reset_buffer() {
         r.shift2();
         assert_eq!(r.emitted(), 0, "действие {action}");
     }
+}
+
+#[test]
+fn remembers_only_last_word_per_field_after_alt_tab() {
+    let mut r = Rig::new();
+    r.eng.cfg.selection = false;
+    r.eng.set_selection(None);
+    r.focus_word_field("first", "");
+    r.type_text("previous Ghbdtn  ");
+    assert_eq!(r.w.borrow().word_focus_queries.get(), 1);
+
+    // Событие Alt+Tab может прийти уже после фактической смены фокуса.
+    r.focus_word_field("second", "");
+    r.alt_tab();
+    r.type_text("vbh");
+    let second = r.text();
+    r.focus_word_field("first", "previous Ghbdtn  ");
+    r.alt_tab();
+    // Менеджер окон мог уже вернуть русскую раскладку.
+    r.w.borrow_mut().cur = 1;
+    r.shift2();
+    r.assert_shows("previous Привет  ", 1);
+    assert_eq!(r.w.borrow().log, ["bs 8", "type 8"]);
+
+    r.alt_tab();
+    r.focus_word_field("second", &second);
+    r.shift2();
+    r.assert_shows("мир", 1);
+}
+
+#[test]
+fn enter_only_discards_the_committed_fields_word() {
+    let mut r = Rig::new();
+    r.focus_word_field("first", "");
+    r.type_text("ghbdtn");
+    r.alt_tab();
+    r.focus_word_field("second", "");
+    r.type_text("vbh");
+    r.focus_word_field("first", "ghbdtn");
+    r.press(KeyCode::KEY_ENTER);
+    r.shift2();
+    r.assert_shows("привет", 1);
+}
+
+#[test]
+fn super_shortcuts_preserve_words_when_workspaces_change() {
+    for (out, back) in [
+        (KeyCode::KEY_2, KeyCode::KEY_1),
+        (KeyCode::KEY_L, KeyCode::KEY_H),
+    ] {
+        let mut r = Rig::new();
+        let meta = [KeyCode::KEY_LEFTMETA];
+        r.focus_word_field("first", "");
+        r.type_text("ghbdtn");
+        r.focus_word_field("second", "");
+        r.press_with(&meta, out);
+        r.type_text("vbh");
+        r.focus_word_field("first", "ghbdtn");
+        r.press_with(&meta, back);
+        r.shift2();
+        r.assert_shows("привет", 1);
+    }
+}
+
+#[test]
+fn cursor_must_return_to_saved_word_with_no_selection() {
+    let mut r = Rig::new();
+    r.focus_word_field("first", "old ");
+    r.type_text("ghbdtn");
+    r.press(KeyCode::KEY_LEFT);
+    r.w.borrow_mut().cursor -= 1;
+    r.shift2();
+    assert_eq!(r.emitted(), 0);
+
+    r.press(KeyCode::KEY_RIGHT);
+    r.w.borrow_mut().cursor += 1;
+    r.w.borrow_mut().sel = Some((4, 10));
+    r.shift2();
+    assert_eq!(r.emitted(), 0);
+
+    r.w.borrow_mut().sel = None;
+    r.shift2();
+    r.assert_shows("old привет", 1);
+}
+
+#[test]
+fn click_escape_and_lone_modifiers_require_word_confirmation() {
+    let pauses: [fn(&mut Rig); 4] = [
+        Rig::click,
+        |r| r.press(KeyCode::KEY_ESC),
+        |r| r.press(KeyCode::KEY_LEFTALT),
+        |r| r.press(KeyCode::KEY_LEFTMETA),
+    ];
+    for pause in pauses {
+        let mut r = Rig::new();
+        r.focus_word_field("first", "");
+        r.type_text("ghbdtn");
+        pause(&mut r);
+        r.focus_word_field("other", "ghbdtn");
+        r.shift2();
+        assert_eq!(r.emitted(), 0);
+
+        r.focus_word_field("first", "xghbdtn");
+        r.shift2();
+        assert_eq!(r.emitted(), 0, "совпала только часть другого слова");
+
+        r.focus_word_field("first", "ghbdtn");
+        r.shift2();
+        r.assert_shows("привет", 1);
+    }
+}
+
+#[test]
+fn checks_continuous_word_before_touching_text_in_focused_field() {
+    let mut r = Rig::new();
+    r.focus_word_field("first", "");
+    r.type_text("ghbdtn");
+    r.w.borrow_mut().cursor = 1;
+    r.shift2();
+    assert_eq!(r.emitted(), 0);
+
+    r.focus_word_field("first", "prefix");
+    r.type_text("ghbdtn");
+    r.shift2();
+    r.assert_shows("prefixпривет", 1);
+
+    r.focus_word_field("second", "");
+    r.w.borrow_mut().cur = 0;
+    r.type_text("ghbdtn");
+    r.w.borrow_mut().set_text("xxxxxx");
+    r.shift2();
+    r.assert_shows("xxxxxx", 0);
+    assert_eq!(r.emitted(), 2);
+}
+
+#[test]
+fn focus_change_during_typing_keeps_fields_separate() {
+    let mut r = Rig::new();
+    r.focus_word_field("first", "");
+    r.type_text("ghbdtn");
+    r.focus_word_field("second", "");
+    r.type_text("vbh");
+    r.shift2();
+    r.assert_shows("мир", 1);
+    r.focus_word_field("first", "ghbdtn");
+    r.shift2();
+    r.assert_shows("привет", 1);
+}
+
+#[test]
+fn remembered_word_is_forgotten_on_edits_pause_resync_and_session_loss() {
+    let invalidations: [fn(&mut Rig); 8] = [
+        |r| r.press(KeyCode::KEY_ENTER),
+        |r| r.press(KeyCode::KEY_KPENTER),
+        |r| r.tap(KeyCode::KEY_BACKSPACE, false),
+        |r| r.press_with(&[KeyCode::KEY_LEFTCTRL], KeyCode::KEY_V),
+        |r| r.type_text(" "),
+        |r| {
+            r.eng.set_enabled(false);
+            r.eng.set_enabled(true);
+        },
+        |r| r.eng.resync(HashSet::new()),
+        |r| {
+            r.w.borrow_mut().inactive = true;
+            r.clock.set(r.clock.get() + 2.0);
+            assert!(r.eng.maintain_words().is_none());
+            r.w.borrow_mut().inactive = false;
+        },
+    ];
+    for (index, invalidate) in invalidations.into_iter().enumerate() {
+        let mut r = Rig::new();
+        r.focus_word_field("first", "");
+        r.type_text("ghbdtn");
+        r.alt_tab();
+        assert!(r.eng.has_saved_words());
+        invalidate(&mut r);
+        assert!(!r.eng.has_saved_words(), "событие {index}");
+        r.w.borrow_mut().set_text("ghbdtn");
+        r.shift2();
+        assert_eq!(r.emitted(), 0, "событие {index}");
+    }
+}
+
+#[test]
+fn remembered_words_expire_while_idle_and_evict_oldest_field() {
+    let mut r = Rig::new();
+    let start = r.clock.get();
+    for index in 0..11 {
+        r.clock.set(start + f64::from(index));
+        r.focus_word_field(&index.to_string(), "");
+        r.type_text("ghbdtn");
+        r.alt_tab();
+    }
+    r.focus_word_field("0", "ghbdtn");
+    r.shift2();
+    assert_eq!(r.emitted(), 0);
+    r.focus_word_field("1", "ghbdtn");
+    r.shift2();
+    r.assert_shows("привет", 1);
+
+    r.clock.set(start + 39.9);
+    assert!(r.eng.maintain_words().is_some());
+    r.clock.set(start + 40.0);
+    assert!(r.eng.maintain_words().is_none());
+    assert!(!r.eng.has_saved_words());
+}
+
+#[test]
+fn losing_focus_during_word_fix_stops_before_next_edit() {
+    for saved in [false, true] {
+        for lose_on_switch in [true, false] {
+            let mut r = Rig::new();
+            r.focus_word_field("first", "");
+            r.type_text("ghbdtn");
+            if saved {
+                r.alt_tab();
+            }
+            r.w.borrow_mut().lose_word_focus_on_switch = lose_on_switch;
+            r.w.borrow_mut().lose_word_focus_on_backspace = !lose_on_switch;
+            r.shift2();
+            assert_eq!(r.emitted(), usize::from(!lose_on_switch));
+            assert!(r.eng.actions().is_empty());
+        }
+    }
+}
+
+#[test]
+fn actual_selection_has_priority_over_saved_word() {
+    let mut r = Rig::new();
+    r.focus_word_field("first", "");
+    r.type_text("ghbdtn");
+    r.alt_tab();
+    r.select_text("vbh ghbdtn");
+    r.shift2();
+    r.assert_shows("мир привет", 1);
+    assert_eq!(r.eng.actions()[0].kind, ActionKind::Selection);
+    assert!(!r.eng.has_saved_words());
 }
 
 #[test]

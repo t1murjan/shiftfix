@@ -1,0 +1,275 @@
+//! Последнее слово поля, оставленного после смены фокуса или движения курсора.
+
+use super::*;
+use std::time::Duration;
+
+const MAX_FIELDS: usize = 10;
+const RETENTION: f64 = 30.0;
+const SESSION_CHECK_INTERVAL: f64 = 1.0;
+
+struct ActiveWord {
+    focus: Option<String>,
+    typed_at: f64,
+    can_save: bool,
+    caps: bool,
+}
+
+pub(super) struct SavedWord {
+    pub(super) focus: String,
+    pub(super) strokes: Vec<Stroke>,
+    pub(super) expected: String,
+    pub(super) layout_code: String,
+    expires_at: f64,
+}
+
+impl SavedWord {
+    pub(super) fn is_fresh(&self, now: f64) -> bool {
+        now < self.expires_at
+    }
+}
+
+#[derive(Default)]
+pub(super) struct Words {
+    active: Option<ActiveWord>,
+    saved: VecDeque<SavedWord>,
+    next_session_check: f64,
+}
+
+impl Words {
+    pub(super) fn focus(&self) -> Option<&str> {
+        self.active.as_ref()?.focus.as_deref()
+    }
+
+    pub(super) fn clear_active(&mut self) {
+        self.active = None;
+    }
+
+    pub(super) fn clear_saved(&mut self) {
+        self.saved.clear();
+        self.disable_active_saving();
+    }
+
+    pub(super) fn disable_active_saving(&mut self) {
+        if let Some(active) = &mut self.active {
+            active.can_save = false;
+        }
+    }
+
+    fn remove(&mut self, focus: &str) -> Option<SavedWord> {
+        let index = self.saved.iter().position(|word| word.focus == focus)?;
+        self.saved.remove(index)
+    }
+
+    fn expire(&mut self, now: f64) {
+        self.saved.retain(|word| word.is_fresh(now));
+    }
+}
+
+impl Engine {
+    pub(super) fn refresh_word_focus(&mut self) {
+        if self.buf.is_empty() {
+            return;
+        }
+        let current = (self.hooks.word_focus_cached)().or_else(|| {
+            self.words.focus()?;
+            (self.hooks.word_focus)()
+        });
+        if self.words.focus() != current.as_deref() {
+            self.suspend_word();
+            self.layout_dirty = true;
+            self.reset("фокус сменился");
+        }
+    }
+
+    pub(super) fn track_word_typing(&mut self) {
+        let now = (self.hooks.clock)();
+        if self.buf.is_empty() || self.words.active.is_none() {
+            let focus = (self.hooks.word_focus)();
+            if let Some(focus) = &focus {
+                self.words.remove(focus);
+            }
+            let caps = focus.is_some() && self.word_caps_on();
+            let can_save = focus.is_some() && !caps;
+            self.words.active = Some(ActiveWord {
+                focus,
+                typed_at: now,
+                can_save,
+                caps,
+            });
+        } else if let Some(active) = &mut self.words.active {
+            active.typed_at = now;
+        }
+    }
+
+    /// Текст мог измениться: старое слово этого поля больше не кандидат.
+    pub(super) fn invalidate_saved_word(&mut self) {
+        if self.words.saved.is_empty() {
+            return;
+        }
+        if let Some(focus) = self.words.focus().map(str::to_owned) {
+            self.words.remove(&focus);
+        }
+        if let Some(focus) = (self.hooks.word_focus)() {
+            self.words.remove(&focus);
+        }
+    }
+
+    pub(super) fn commit_word_field(&mut self) {
+        if self.words.saved.is_empty() {
+            return;
+        }
+        // Enter мог уже перевести фокус. Когда набор привязан к полю,
+        // это поле известно независимо от нового снимка фокуса.
+        let origin = self
+            .words
+            .focus()
+            .map(str::to_owned)
+            .or_else(|| (self.hooks.word_focus)());
+        if let Some(focus) = origin {
+            self.words.remove(&focus);
+        } else {
+            self.words.clear_saved();
+        }
+    }
+
+    pub(super) fn suspend_word(&mut self) {
+        let Some(ActiveWord {
+            focus: Some(focus),
+            typed_at,
+            can_save: true,
+            ..
+        }) = self.words.active.take()
+        else {
+            return;
+        };
+        let now = (self.hooks.clock)();
+        self.words.expire(now);
+        self.words.remove(&focus);
+        let expires_at = typed_at + RETENTION;
+        if now >= expires_at || self.buf.is_segment() || self.word_caps_on() {
+            return;
+        }
+        let Ok(start) = self.buf.fix_start(self.cfg.max_word_len) else {
+            return;
+        };
+        let strokes = &self.buf.strokes()[start..];
+        let Some(layout) = strokes[0].layout else {
+            return;
+        };
+        let Some(layout_code) = self.codes.get(layout) else {
+            return;
+        };
+        if strokes
+            .iter()
+            .any(|stroke| stroke.key != KeyCode::KEY_SPACE && stroke.layout != Some(layout))
+        {
+            return;
+        }
+        let Some(expected) = self.render_word(strokes, Some(layout), false) else {
+            return;
+        };
+        if (self.hooks.guard)().is_some() {
+            self.words = Words::default();
+            return;
+        }
+        if self.words.saved.is_empty() {
+            self.words.next_session_check = now + SESSION_CHECK_INTERVAL;
+        }
+        if self.words.saved.len() == MAX_FIELDS {
+            self.words.saved.pop_front();
+        }
+        self.words.saved.push_back(SavedWord {
+            focus,
+            strokes: strokes.to_vec(),
+            expected,
+            layout_code: layout_code.clone(),
+            expires_at,
+        });
+    }
+
+    pub(super) fn take_matching_word(&mut self, focus: &str) -> Option<SavedWord> {
+        self.words.expire((self.hooks.clock)());
+        let word = self.words.saved.iter().find(|word| word.focus == focus)?;
+        if !(self.hooks.word_matches)(&word.focus, &word.expected) {
+            return None;
+        }
+        self.words.remove(focus)
+    }
+
+    pub(super) fn has_saved_words(&self) -> bool {
+        !self.words.saved.is_empty()
+    }
+
+    pub(super) fn resume_word(&mut self, focus: String) {
+        let caps = self.word_caps_on();
+        self.words.active = Some(ActiveWord {
+            focus: Some(focus),
+            typed_at: (self.hooks.clock)(),
+            can_save: !caps,
+            caps,
+        });
+    }
+
+    pub(super) fn can_retype_word(&self, target: usize, strokes: &[Stroke]) -> bool {
+        self.tables(&self.codes)
+            .get(target)
+            .and_then(Option::as_ref)
+            .is_some_and(|layout| {
+                strokes
+                    .iter()
+                    .all(|stroke| terminal::terminal_char(layout, stroke).is_some())
+            })
+    }
+
+    pub(super) fn active_word_text(&self, start: usize, source: Option<usize>) -> Option<String> {
+        self.render_word(
+            &self.buf.strokes()[start..],
+            source,
+            self.words.active.as_ref()?.caps,
+        )
+    }
+
+    fn render_word(&self, strokes: &[Stroke], source: Option<usize>, caps: bool) -> Option<String> {
+        let tables = self.tables(&self.codes);
+        strokes
+            .iter()
+            .map(|stroke| {
+                let layout = tables.get(stroke.layout.or(source)?)?.as_ref()?;
+                let letter = layout
+                    .char_at(stroke.key, false)
+                    .is_some_and(char::is_alphabetic);
+                let shift = stroke.shift ^ (caps && letter);
+                terminal::terminal_char(layout, &Stroke { shift, ..*stroke })
+            })
+            .collect()
+    }
+
+    pub(super) fn word_caps_on(&mut self) -> bool {
+        !self.keymap.caps_switches_group && (self.hooks.caps_on)()
+    }
+
+    /// Таймер службы освобождает память даже без новых событий ввода.
+    pub(crate) fn maintain_words(&mut self) -> Option<Duration> {
+        let now = (self.hooks.clock)();
+        self.words.expire(now);
+        if self.words.saved.is_empty() {
+            return None;
+        }
+        if now >= self.words.next_session_check {
+            if (self.hooks.guard)().is_some() {
+                self.words = Words::default();
+                self.forget_selection();
+                self.forget("сеанс сменился");
+                return None;
+            }
+            self.words.next_session_check = now + SESSION_CHECK_INTERVAL;
+        }
+        let wake = self
+            .words
+            .saved
+            .iter()
+            .map(|word| word.expires_at)
+            .fold(self.words.next_session_check, f64::min);
+        Some(Duration::from_secs_f64(wake - now))
+    }
+}

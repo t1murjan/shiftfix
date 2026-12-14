@@ -94,6 +94,8 @@ pub trait Selection {
     fn paste(&mut self, text: &str, keys: &mut dyn Keys) -> Result<()>;
 }
 
+type WordMatches = Box<dyn Fn(&str, &str) -> bool>;
+
 /// О чём ещё движок спрашивает службу.
 pub(crate) struct Hooks {
     /// Горит ли CapsLock.
@@ -102,4 +104,10 @@ pub(crate) struct Hooks {
     pub clock: Box<dyn Fn() -> f64>,
     /// Почему исправлять сейчас нельзя (`None` — можно): неактивный сеанс и т.п.
     pub guard: Box<dyn FnMut() -> Option<String>>,
+    /// Идентификатор редактируемого поля с фокусом.
+    pub word_focus: Box<dyn Fn() -> Option<String>>,
+    /// Снимок от наблюдателя фокуса, без запросов к приложению.
+    pub word_focus_cached: Box<dyn Fn() -> Option<String>>,
+    pub word_matches: WordMatches,
+    pub word_suffix_matches: WordMatches,
 }

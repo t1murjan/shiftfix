@@ -11,7 +11,7 @@ mod uinput;
 
 use std::fs::File;
 use std::path::{Path, PathBuf};
-use std::sync::mpsc::{self, Sender};
+use std::sync::mpsc::{self, RecvTimeoutError, Sender};
 use std::sync::{Arc, LazyLock};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -105,6 +105,7 @@ pub fn run(path: PathBuf, cfg: Config) -> Result<()> {
     let leds = Arc::clone(&registry);
     let selection_active = Active::default();
     let mut logind = Logind::default();
+    selection::warm_word_focus();
     let engine = Engine::new(
         cfg.clone(),
         backend::make(&cfg),
@@ -114,6 +115,10 @@ pub fn run(path: PathBuf, cfg: Config) -> Result<()> {
             caps_on: Box::new(move || leds.caps_led()),
             clock: Box::new(monotonic),
             guard: Box::new(move || session::blocked(&mut logind)),
+            word_focus: Box::new(selection::word_focus),
+            word_focus_cached: Box::new(selection::word_focus_cached),
+            word_matches: Box::new(selection::word_matches),
+            word_suffix_matches: Box::new(selection::word_suffix_matches),
         },
     );
     tray::watch_theme(path.clone(), tx.clone());
@@ -132,7 +137,16 @@ pub fn run(path: PathBuf, cfg: Config) -> Result<()> {
     );
     daemon.update_tray();
 
-    for msg in rx {
+    loop {
+        let received = match daemon.engine.maintain_words() {
+            Some(wait) => rx.recv_timeout(wait),
+            None => rx.recv().map_err(|_| RecvTimeoutError::Disconnected),
+        };
+        let msg = match received {
+            Ok(msg) => msg,
+            Err(RecvTimeoutError::Timeout) => continue,
+            Err(RecvTimeoutError::Disconnected) => break,
+        };
         if !daemon.handle(msg) {
             break;
         }
@@ -426,6 +440,10 @@ mod tests {
                 caps_on: Box::new(|| false),
                 clock: Box::new(monotonic),
                 guard: Box::new(|| None),
+                word_focus: Box::new(|| None),
+                word_focus_cached: Box::new(|| None),
+                word_matches: Box::new(|_, _| false),
+                word_suffix_matches: Box::new(|_, _| false),
             },
         );
         Daemon::new(path, cfg, engine, registry, tx, Active::default())

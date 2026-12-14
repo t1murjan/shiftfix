@@ -459,7 +459,7 @@ fn recent(start: f64, now: f64) -> bool {
     (0.0..=FRESH_SECONDS).contains(&(now - start))
 }
 
-fn terminal_char(layout: &Layout, stroke: &Stroke) -> Option<char> {
+pub(super) fn terminal_char(layout: &Layout, stroke: &Stroke) -> Option<char> {
     if layout.is_dead(stroke.key, stroke.shift) {
         return None;
     }

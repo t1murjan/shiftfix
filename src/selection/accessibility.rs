@@ -1,0 +1,639 @@
+//! Адрес поля и проверка текста у курсора через шину доступности AT-SPI.
+
+use std::pin::Pin;
+use std::sync::mpsc::{self, Receiver, SyncSender, TryRecvError};
+use std::sync::{Arc, Mutex, OnceLock};
+use std::task::{Context, Poll, Wake, Waker};
+use std::thread::{self, Thread};
+use std::time::{Duration, Instant};
+
+use serde::{Deserialize, Serialize};
+use zbus::blocking::{Connection, MessageIterator, connection::Builder};
+use zbus::export::futures_core::Stream;
+use zbus::message::{Message, Type};
+use zbus::names::OwnedUniqueName;
+use zbus::zvariant::{DynamicDeserialize, DynamicType, OwnedObjectPath, OwnedValue};
+use zbus::{MatchRule, MessageStream};
+
+const ROOT: &str = "/org/a11y/atspi/accessible/root";
+const REGISTRY: &str = "org.a11y.atspi.Registry";
+const ACCESSIBLE: &str = "org.a11y.atspi.Accessible";
+const TEXT: &str = "org.a11y.atspi.Text";
+const PROPERTIES: &str = "org.freedesktop.DBus.Properties";
+const FOCUS_EVENT: &str = "org.a11y.atspi.Event.Object";
+const QUERY_TIME: Duration = Duration::from_millis(65);
+const CALL_TIME: Duration = Duration::from_millis(45);
+const BACKGROUND_TIME: Duration = Duration::from_millis(150);
+const FOCUS_SETTLE: Duration = Duration::from_millis(10);
+const RETRY: Duration = Duration::from_secs(2);
+const MAX_NODES: usize = 192;
+const MAX_PARENTS: usize = 24;
+const MAX_EVENTS: usize = 64;
+const MAX_REPLY: usize = 64 * 1024;
+const MAX_WORD: usize = 256;
+
+const ACTIVE: u64 = 1 << 1;
+const DEFUNCT: u64 = 1 << 6;
+const EDITABLE: u64 = 1 << 7;
+const ENABLED: u64 = 1 << 8;
+const FOCUSED: u64 = 1 << 12;
+const SENSITIVE: u64 = 1 << 24;
+const SHOWING: u64 = 1 << 25;
+const STALE: u64 = 1 << 27;
+const READ_ONLY: u64 = 1 << 43;
+
+const ROLE_INVALID: u32 = 0;
+const ROLE_DIALOG: u32 = 16;
+const ROLE_FRAME: u32 = 23;
+const ROLE_PASSWORD_TEXT: u32 = 40;
+const ROLE_UNKNOWN: u32 = 67;
+const ROLE_WINDOW: u32 = 69;
+
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, zbus::zvariant::Type)]
+struct Object(OwnedUniqueName, OwnedObjectPath);
+
+struct Field {
+    object: Object,
+    window: Object,
+    key: String,
+}
+
+struct Query {
+    expected: Option<Expected>,
+    deadline: Instant,
+    reply: SyncSender<Option<String>>,
+}
+
+struct Expected {
+    key: String,
+    text: String,
+    length: i32,
+    require_boundary: bool,
+}
+
+struct Worker {
+    tx: SyncSender<Query>,
+    thread: Thread,
+    cached: Arc<Mutex<Option<String>>>,
+}
+
+static WORKER: OnceLock<Option<Worker>> = OnceLock::new();
+
+pub(crate) fn warm_word_focus() {
+    worker();
+}
+
+pub(crate) fn word_focus_cached() -> Option<String> {
+    worker()?.cached.try_lock().ok()?.clone()
+}
+
+pub(crate) fn word_focus() -> Option<String> {
+    query(None)
+}
+
+pub(crate) fn word_matches(focus: &str, expected: &str) -> bool {
+    query_text(focus, expected, true)
+}
+
+pub(crate) fn word_suffix_matches(focus: &str, expected: &str) -> bool {
+    query_text(focus, expected, false)
+}
+
+fn query_text(focus: &str, expected: &str, require_boundary: bool) -> bool {
+    let Some(length) = text_length(expected, require_boundary) else {
+        return false;
+    };
+    query(Some(Expected {
+        key: focus.to_owned(),
+        text: expected.to_owned(),
+        length,
+        require_boundary,
+    }))
+    .is_some()
+}
+
+fn worker() -> Option<&'static Worker> {
+    WORKER
+        .get_or_init(|| {
+            let (tx, rx) = mpsc::sync_channel(1);
+            let cached = Arc::new(Mutex::new(None));
+            let slot = Arc::clone(&cached);
+            let thread = thread::Builder::new()
+                .name("word-focus".into())
+                .spawn(move || run(rx, &slot))
+                .ok()?;
+            Some(Worker {
+                tx,
+                thread: thread.thread().clone(),
+                cached,
+            })
+        })
+        .as_ref()
+}
+
+fn query(expected: Option<Expected>) -> Option<String> {
+    let worker = worker()?;
+    let (reply, result) = mpsc::sync_channel(1);
+    let deadline = Instant::now() + QUERY_TIME;
+    worker
+        .tx
+        .try_send(Query {
+            expected,
+            deadline,
+            reply,
+        })
+        .ok()?;
+    worker.thread.unpark();
+    result
+        .recv_timeout(deadline.saturating_duration_since(Instant::now()))
+        .ok()
+        .flatten()
+}
+
+struct WakeWorker(Thread);
+
+impl Wake for WakeWorker {
+    fn wake(self: Arc<Self>) {
+        self.0.unpark();
+    }
+}
+
+fn run(rx: Receiver<Query>, cached: &Mutex<Option<String>>) {
+    let waker = Waker::from(Arc::new(WakeWorker(thread::current())));
+    let mut context = Context::from_waker(&waker);
+    let mut client = Client::connect();
+    let mut reconnect = Instant::now() + RETRY;
+
+    if let Some(client) = &mut client {
+        client.discover(cached, &mut context);
+    }
+    loop {
+        if let Some(bus) = &mut client {
+            match bus.events(&mut context) {
+                Some(true) => publish(cached, None),
+                Some(false) => {}
+                None => {
+                    publish(cached, None);
+                    client = None;
+                }
+            }
+        }
+        let query = match rx.try_recv() {
+            Ok(query) => query,
+            Err(TryRecvError::Empty) => {
+                if let Some(client) = &mut client
+                    && let Some(refresh_at) = client.refresh_at
+                {
+                    let remaining = refresh_at.saturating_duration_since(Instant::now());
+                    if remaining.is_zero() {
+                        client.refresh(cached, &mut context);
+                    } else {
+                        thread::park_timeout(remaining);
+                    }
+                } else {
+                    thread::park();
+                }
+                continue;
+            }
+            Err(TryRecvError::Disconnected) => return,
+        };
+        let result = if Instant::now() < query.deadline {
+            client
+                .as_mut()
+                .and_then(|client| client.answer(&query, cached, &mut context))
+        } else {
+            None
+        };
+        let _ = query.reply.try_send(result);
+
+        if client.is_none() && Instant::now() >= reconnect {
+            client = Client::connect();
+            reconnect = Instant::now() + RETRY;
+        }
+        if let Some(client) = &mut client
+            && client.focus.is_none()
+        {
+            client.discover(cached, &mut context);
+        }
+    }
+}
+
+fn publish(cached: &Mutex<Option<String>>, value: Option<String>) {
+    if let Ok(mut slot) = cached.lock() {
+        *slot = value;
+    }
+}
+
+struct Client {
+    conn: Connection,
+    events: MessageStream,
+    focus: Option<Object>,
+    next_scan: Instant,
+    refresh_at: Option<Instant>,
+}
+
+impl Client {
+    fn connect() -> Option<Self> {
+        let session = Builder::session()
+            .ok()?
+            .method_timeout(BACKGROUND_TIME)
+            .build()
+            .ok()?;
+        let address: String = session
+            .call_method(
+                Some("org.a11y.Bus"),
+                "/org/a11y/bus",
+                Some("org.a11y.Bus"),
+                "GetAddress",
+                &(),
+            )
+            .ok()?
+            .body()
+            .deserialize()
+            .ok()?;
+        let conn = Builder::address(address.as_str())
+            .ok()?
+            .method_timeout(CALL_TIME)
+            .build()
+            .ok()?;
+        let rule = MatchRule::builder()
+            .msg_type(Type::Signal)
+            .interface(FOCUS_EVENT)
+            .ok()?
+            .member("StateChanged")
+            .ok()?
+            .add_arg("focused")
+            .ok()?
+            .build();
+        let events = MessageIterator::for_match_rule(rule, &conn, Some(MAX_EVENTS))
+            .ok()?
+            .into_inner();
+        conn.call_method(
+            Some(REGISTRY),
+            "/org/a11y/atspi/registry",
+            Some(REGISTRY),
+            "RegisterEvent",
+            // Старые и новые registryd принимают регистрацию без свойств.
+            &("Object:StateChanged:Focused",),
+        )
+        .ok()?;
+        Some(Self {
+            conn,
+            events,
+            focus: None,
+            next_scan: Instant::now(),
+            refresh_at: None,
+        })
+    }
+
+    /// Применяет изменения в порядке прибытия. Повторный сигнал того же поля
+    /// не инвалидирует снимок. При переполнении не используем старый адрес.
+    fn events(&mut self, context: &mut Context<'_>) -> Option<bool> {
+        let mut changed = false;
+        for _ in 0..=MAX_EVENTS {
+            match Pin::new(&mut self.events).poll_next(context) {
+                Poll::Pending => return Some(changed),
+                Poll::Ready(Some(Ok(message))) => changed |= self.apply_event(&message)?,
+                Poll::Ready(_) => return None,
+            }
+        }
+        None
+    }
+
+    fn apply_event(&mut self, message: &Message) -> Option<bool> {
+        // Первые три поля одинаковы в старых и новых версиях AT-SPI.
+        let body = message.body();
+        let (kind, focused, _): (&str, i32, i32) = body.deserialize_unchecked().ok()?;
+        let header = message.header();
+        let object = Object(
+            header.sender()?.to_owned().into(),
+            header.path()?.to_owned().into(),
+        );
+        let changed = match (kind, focused) {
+            ("focused", 1) => {
+                // GTK может послать событие раньше, чем GetState увидит новый
+                // фокус. Запрос движка всё ещё можно обработать сразу.
+                self.refresh_at = Some(Instant::now() + FOCUS_SETTLE);
+                let changed = self.focus.as_ref() != Some(&object);
+                self.focus = Some(object);
+                changed
+            }
+            ("focused", 0) if self.focus.as_ref() == Some(&object) => {
+                self.focus = None;
+                self.refresh_at = None;
+                true
+            }
+            _ => false,
+        };
+        Some(changed)
+    }
+
+    fn probe(&self, deadline: Instant) -> Probe<'_> {
+        Probe {
+            conn: &self.conn,
+            deadline,
+        }
+    }
+
+    fn discover(&mut self, cached: &Mutex<Option<String>>, context: &mut Context<'_>) {
+        let now = Instant::now();
+        if now >= self.next_scan {
+            self.next_scan = now + RETRY;
+            let found = self.probe(now + BACKGROUND_TIME).scan();
+            if self.events(context) == Some(false) {
+                self.focus = found;
+            }
+            self.refresh(cached, context);
+        }
+    }
+
+    fn refresh(&mut self, cached: &Mutex<Option<String>>, context: &mut Context<'_>) {
+        self.refresh_at = None;
+        let field = self
+            .focus
+            .as_ref()
+            .and_then(|object| self.probe(Instant::now() + BACKGROUND_TIME).field(object));
+        self.publish_if_current(cached, context, field);
+    }
+
+    fn publish_if_current(
+        &mut self,
+        cached: &Mutex<Option<String>>,
+        context: &mut Context<'_>,
+        field: Option<Field>,
+    ) -> Option<String> {
+        let key = if self.events(context) == Some(false) {
+            field.map(|field| {
+                self.refresh_at = None;
+                field.key
+            })
+        } else {
+            // До следующей проверки снимок остаётся пустым, если проверка
+            // сама пересеклась с новой сменой фокуса.
+            None
+        };
+        publish(cached, key.clone());
+        key
+    }
+
+    fn answer(
+        &mut self,
+        query: &Query,
+        cached: &Mutex<Option<String>>,
+        context: &mut Context<'_>,
+    ) -> Option<String> {
+        let probe = self.probe(query.deadline);
+        let field = self.focus.as_ref().and_then(|object| probe.field(object));
+        let matches = query.expected.as_ref().is_none_or(|expected| {
+            field
+                .as_ref()
+                .filter(|field| field.key == expected.key)
+                .is_some_and(|field| probe.matches(field, expected) == Some(true))
+        });
+        let key = self.publish_if_current(cached, context, field);
+        matches.then_some(key).flatten()
+    }
+}
+
+struct Probe<'a> {
+    conn: &'a Connection,
+    deadline: Instant,
+}
+
+impl Probe<'_> {
+    fn call<R>(
+        &self,
+        name: &str,
+        path: &str,
+        interface: &str,
+        method: &str,
+        input: &(impl Serialize + DynamicType),
+    ) -> Option<R>
+    where
+        R: for<'de> DynamicDeserialize<'de>,
+    {
+        if Instant::now() >= self.deadline {
+            return None;
+        }
+        let message = self
+            .conn
+            .call_method(Some(name), path, Some(interface), method, input)
+            .ok()?;
+        let body = message.body();
+        if Instant::now() >= self.deadline || body.len() > MAX_REPLY {
+            return None;
+        }
+        body.deserialize().ok()
+    }
+
+    fn read<R>(
+        &self,
+        object: &Object,
+        interface: &str,
+        method: &str,
+        input: &(impl Serialize + DynamicType),
+    ) -> Option<R>
+    where
+        R: for<'de> DynamicDeserialize<'de>,
+    {
+        self.call(
+            object.0.as_str(),
+            object.1.as_str(),
+            interface,
+            method,
+            input,
+        )
+    }
+
+    fn property<R: TryFrom<OwnedValue>>(
+        &self,
+        object: &Object,
+        interface: &str,
+        name: &str,
+    ) -> Option<R> {
+        R::try_from(self.read::<OwnedValue>(object, PROPERTIES, "Get", &(interface, name))?).ok()
+    }
+
+    fn role(&self, object: &Object) -> Option<u32> {
+        self.read(object, ACCESSIBLE, "GetRole", &())
+    }
+
+    fn state(&self, object: &Object) -> Option<u64> {
+        let states: Vec<u32> = self.read(object, ACCESSIBLE, "GetState", &())?;
+        let [lo, hi] = states.as_slice() else {
+            return None;
+        };
+        Some(u64::from(*lo) | (u64::from(*hi) << 32))
+    }
+
+    fn active(&self, object: &Object) -> Option<bool> {
+        let state = self.state(object)?;
+        Some(state & (ACTIVE | SHOWING) == ACTIVE | SHOWING && state & (DEFUNCT | STALE) == 0)
+    }
+
+    fn editable(&self, object: &Object) -> Option<bool> {
+        let state = self.state(object)?;
+        let required = FOCUSED | EDITABLE | ENABLED | SENSITIVE | SHOWING;
+        Some(
+            state & required == required
+                && state & (DEFUNCT | STALE | READ_ONLY) == 0
+                && !matches!(
+                    self.role(object)?,
+                    ROLE_INVALID | ROLE_UNKNOWN | ROLE_PASSWORD_TEXT
+                ),
+        )
+    }
+
+    fn field(&self, object: &Object) -> Option<Field> {
+        if !self.editable(object)? {
+            return None;
+        }
+        let mut parent = object.clone();
+        for _ in 0..MAX_PARENTS {
+            let (name, path) = self.property(&parent, ACCESSIBLE, "Parent")?;
+            parent = Object(name, path);
+            if parent.0 != object.0 || parent.1.as_str() == ROOT {
+                return None;
+            }
+            match self.role(&parent)? {
+                ROLE_PASSWORD_TEXT => return None,
+                ROLE_DIALOG | ROLE_FRAME | ROLE_WINDOW => {
+                    if !self.active(&parent)? {
+                        return None;
+                    }
+                    return Some(Field {
+                        object: object.clone(),
+                        key: format!(
+                            "{}|{}|{}|{}",
+                            self.conn.server_guid(),
+                            object.0,
+                            parent.1,
+                            object.1,
+                        ),
+                        window: parent,
+                    });
+                }
+                _ => {}
+            }
+        }
+        None
+    }
+
+    fn children(&self, object: &Object) -> Option<Vec<Object>> {
+        let children: Vec<Object> = self.read(object, ACCESSIBLE, "GetChildren", &())?;
+        (children.len() <= MAX_NODES).then_some(children)
+    }
+
+    /// Только начальное обнаружение, если событие уже было до подключения.
+    /// Содержимое окон не запрашиваем, обходим лишь дерево активного окна.
+    fn scan(&self) -> Option<Object> {
+        let apps: Vec<Object> = self.call(REGISTRY, ROOT, ACCESSIBLE, "GetChildren", &())?;
+        if apps.len() > MAX_NODES {
+            return None;
+        }
+        let mut window = None;
+        let mut budget = MAX_NODES.checked_sub(apps.len())?;
+        for app in apps {
+            let children = self.children(&app)?;
+            budget = budget.checked_sub(children.len())?;
+            for child in children {
+                if self.active(&child)? && window.replace(child).is_some() {
+                    return None;
+                }
+            }
+        }
+
+        let mut pending = self.children(&window?)?;
+        budget = budget.checked_sub(pending.len())?;
+        let mut focused = None;
+        while let Some(node) = pending.pop() {
+            let state = self.state(&node)?;
+            if state & (DEFUNCT | STALE) != 0 {
+                return None;
+            }
+            if state & FOCUSED != 0 && focused.replace(node.clone()).is_some() {
+                return None;
+            }
+            if state & SHOWING != 0 && state & FOCUSED == 0 {
+                let children = self.children(&node)?;
+                budget = budget.checked_sub(children.len())?;
+                pending.extend(children);
+            }
+        }
+        focused
+    }
+
+    fn caret(&self, object: &Object) -> Option<i32> {
+        let offset = self.property(object, TEXT, "CaretOffset")?;
+        let selections: i32 = self.read(object, TEXT, "GetNSelections", &())?;
+        (offset >= 0 && selections == 0).then_some(offset)
+    }
+
+    fn matches(&self, field: &Field, expected: &Expected) -> Option<bool> {
+        let caret = self.caret(&field.object)?;
+        let start = caret
+            .checked_sub(expected.length)
+            .filter(|&start| start >= 0)?;
+        let needs_boundary = start > 0 && expected.require_boundary;
+        let range_start = start - i32::from(needs_boundary);
+        let text: String = self.read(&field.object, TEXT, "GetText", &(range_start, caret))?;
+        Some(
+            matching_context(&text, &expected.text, needs_boundary)
+                && self.caret(&field.object)? == caret
+                && self.editable(&field.object)?
+                && self.active(&field.window)?,
+        )
+    }
+}
+
+fn text_length(expected: &str, require_boundary: bool) -> Option<i32> {
+    if expected.is_empty() || expected.len() > MAX_WORD * 4 {
+        return None;
+    }
+    if require_boundary {
+        let word = expected.trim_end_matches(' ');
+        if word.is_empty() || word.chars().any(|c| c.is_whitespace() || c.is_control()) {
+            return None;
+        }
+    }
+    let length = expected.chars().count();
+    (length <= MAX_WORD).then_some(length as i32)
+}
+
+fn matching_context(text: &str, expected: &str, needs_boundary: bool) -> bool {
+    if needs_boundary {
+        let mut chars = text.chars();
+        chars.next().is_some_and(char::is_whitespace) && chars.as_str() == expected
+    } else {
+        text == expected
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn word_offsets_are_character_offsets_and_include_spaces() {
+        assert_eq!(text_length("Привет  ", true), Some(8));
+        assert_eq!(text_length("dhji!", true), Some(5));
+        assert_eq!(text_length("", true), None);
+        assert_eq!(text_length("   ", true), None);
+        assert_eq!(text_length("two words", true), None);
+        assert_eq!(text_length("word\n", true), None);
+        assert_eq!(text_length(&"ж".repeat(MAX_WORD + 1), true), None);
+        assert_eq!(text_length("два слова\n", false), Some(10));
+    }
+
+    #[test]
+    fn suffix_must_match_exactly_and_start_at_a_word_boundary_for_recovery() {
+        assert!(matching_context("Привет  ", "Привет  ", false));
+        assert!(matching_context(" Привет  ", "Привет  ", true));
+        assert!(matching_context("\nПривет  ", "Привет  ", true));
+        assert!(!matching_context("яПривет  ", "Привет  ", true));
+        assert!(!matching_context("!Привет  ", "Привет  ", true));
+        assert!(!matching_context("Привет  ", "Привет  ", true));
+        assert!(!matching_context(" Привет ", "Привет  ", true));
+        assert!(!matching_context(" Привет  лишнее", "Привет  ", true));
+    }
+}

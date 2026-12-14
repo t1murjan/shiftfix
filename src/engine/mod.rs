@@ -20,6 +20,7 @@ mod taps;
 mod terminal;
 #[cfg(test)]
 mod tests;
+mod words;
 
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::Arc;
@@ -39,6 +40,7 @@ use crate::keys::{Stroke, is_char, is_ctrl, is_modifier, is_nav, is_neutral, is_
 use buffer::Buffer;
 use taps::Taps;
 use terminal::TerminalTracking;
+use words::{SavedWord, Words};
 
 /// Вставку длиннее нельзя «прокрутить» повторным ⇧⇧.
 pub(crate) const SEGMENT_MAX: usize = 200;
@@ -76,6 +78,7 @@ pub(crate) struct Engine {
     keymap: Keymap,
     enabled: bool,
     buf: Buffer,
+    words: Words,
     /// Зажатые физические клавиши.
     down: HashSet<KeyCode>,
     /// ⇧⇧ и одиночные Ctrl/Alt/Meta.
@@ -119,6 +122,7 @@ impl Engine {
             keymap: Keymap::default(),
             enabled: true,
             buf: Buffer::default(),
+            words: Words::default(),
             down: HashSet::new(),
             taps: Taps::default(),
             touch_down: HashMap::new(),
@@ -160,6 +164,7 @@ impl Engine {
         self.info_cache = None;
         self.layout_dirty = true;
         self.terminal.clear();
+        self.words = Words::default();
         self.reset("сменился переключатель раскладки");
     }
 
@@ -167,6 +172,7 @@ impl Engine {
         self.keymap = keymap;
         self.info_cache = None;
         self.terminal.clear();
+        self.words.clear_saved();
     }
 
     // Входящие события.
@@ -199,6 +205,7 @@ impl Engine {
                 self.terminal.clear();
                 self.forget_terminal_position();
                 if is_char(key) || key == KeyCode::KEY_BACKSPACE {
+                    self.invalidate_saved_word();
                     self.selection_attempted = false;
                     self.reset("автоповтор");
                 }
@@ -213,6 +220,7 @@ impl Engine {
         }
         if !left {
             if value == 1 {
+                self.invalidate_saved_word();
                 self.forget_selection();
                 self.forget("клик");
             }
@@ -221,6 +229,7 @@ impl Engine {
         match value {
             1 => {
                 self.capture_terminal_mouse(ts);
+                self.suspend_word();
                 self.selection_valid = false;
                 self.selection_attempted = false;
                 self.mouse_selection.pressed_at = Some(ts);
@@ -270,6 +279,7 @@ impl Engine {
                     .remove(device)
                     .is_some_and(|start| ts - start <= TOUCH_TAP_MAX);
                 if tapped && self.enabled {
+                    self.suspend_word();
                     self.forget_selection();
                     self.forget("тап по тачпаду");
                 }
@@ -296,12 +306,14 @@ impl Engine {
     /// После потери событий зажатые клавиши берутся у ядра, буфер и выделение забываются.
     pub(crate) fn resync(&mut self, held: HashSet<KeyCode>) {
         self.down = held;
+        self.words = Words::default();
         self.forget_selection();
         self.forget("пересинхронизация");
     }
 
     pub(crate) fn set_enabled(&mut self, flag: bool) {
         self.enabled = flag;
+        self.words = Words::default();
         self.forget_selection();
         self.forget(if flag {
             "снова работаю"
@@ -329,7 +341,14 @@ impl Engine {
         if is_neutral(key) {
             self.terminal.clear();
             self.layout_dirty |= key == KeyCode::KEY_CAPSLOCK;
+            if key == KeyCode::KEY_CAPSLOCK {
+                self.words.disable_active_saving();
+            }
             return;
+        }
+        let enter = matches!(key, KeyCode::KEY_ENTER | KeyCode::KEY_KPENTER);
+        if enter {
+            self.commit_word_field();
         }
         let extends_selection = held.shift && is_nav(key);
         if held.modifier {
@@ -337,7 +356,20 @@ impl Engine {
             self.forget_terminal_position();
             // Сохраняем выделение при копировании и Ctrl+Shift+стрелках.
             // Alt/Meta могут менять фокус; Ctrl+A пришлёт новое событие PRIMARY.
-            let alt_or_meta = self.down.iter().any(|&k| is_modifier(k) && !is_ctrl(k));
+            let meta = self.down.contains(&KeyCode::KEY_LEFTMETA)
+                || self.down.contains(&KeyCode::KEY_RIGHTMETA);
+            let alt_or_meta = meta
+                || self.down.contains(&KeyCode::KEY_LEFTALT)
+                || self.down.contains(&KeyCode::KEY_RIGHTALT);
+            let focus_shortcut = alt_or_meta
+                && (is_nav(key)
+                    || matches!(key, KeyCode::KEY_TAB | KeyCode::KEY_ESC)
+                    || (meta && is_char(key)));
+            if focus_shortcut {
+                self.suspend_word();
+            } else if !enter {
+                self.invalidate_saved_word();
+            }
             let keeps_selection = !alt_or_meta
                 && (key == KeyCode::KEY_C || key == KeyCode::KEY_INSERT || extends_selection);
             if !keeps_selection {
@@ -353,6 +385,8 @@ impl Engine {
         if is_char(key) {
             self.typed(key, held.shift, ts);
         } else if key == KeyCode::KEY_BACKSPACE {
+            self.refresh_word_focus();
+            self.invalidate_saved_word();
             self.forget_selection();
             self.buf.pop();
         } else {
@@ -362,6 +396,11 @@ impl Engine {
                 self.note_selection_attempt();
             } else {
                 self.forget_selection();
+            }
+            if is_nav(key) || matches!(key, KeyCode::KEY_TAB | KeyCode::KEY_ESC) {
+                self.suspend_word();
+            } else if !enter {
+                self.invalidate_saved_word();
             }
             self.reset("курсор сдвинулся");
             self.note_terminal_cursor_key(key, !held.any);
@@ -379,6 +418,7 @@ impl Engine {
             }
         } else if self.taps.lone_mod_released(key) && !is_ctrl(key) {
             // Одиночный Alt открывает меню, Meta — лаунчер: фокус ушёл.
+            self.suspend_word();
             self.forget_selection();
             self.reset("одиночный Alt/Meta");
             self.forget_terminal_position();
@@ -387,6 +427,8 @@ impl Engine {
 
     fn typed(&mut self, key: KeyCode, shift: bool, ts: f64) {
         self.forget_selection();
+        self.refresh_word_focus();
+        self.track_word_typing();
         if key != KeyCode::KEY_SPACE && (self.layout_dirty || self.buf.at_word_start()) {
             self.layout = self.current_layout();
             self.layout_dirty = false;
@@ -443,6 +485,7 @@ impl Engine {
             debug!("буфер сброшен: {why}");
         }
         self.buf.clear();
+        self.words.clear_active();
         self.terminal.clear_typed();
     }
 
@@ -466,18 +509,17 @@ impl Engine {
         self.mouse_selection.last_click_at = None;
         if let Some(reason) = (self.hooks.guard)() {
             info!("⇧⇧ пропущен: {reason}");
+            self.words = Words::default();
             self.forget_selection();
             self.reset("исправлять нельзя");
             return;
         }
         let allow_copy = self.cfg.selection && self.selection_attempted && self.buf.is_empty();
         let result = if (self.selection_valid || allow_copy) && self.selection.is_some() {
+            self.invalidate_saved_word();
             self.fix_selection(allow_copy, ts)
-        } else if !self.buf.is_empty() {
-            self.fix_word()
         } else {
-            debug!("⇧⇧: исправлять нечего");
-            Ok(())
+            self.fix_focused_word()
         };
         if let Err(err) = result {
             error!("{err:#}");
@@ -485,7 +527,28 @@ impl Engine {
         }
     }
 
-    fn fix_word(&mut self) -> Result<()> {
+    fn fix_focused_word(&mut self) -> Result<()> {
+        if self.buf.is_empty() && !self.has_saved_words() {
+            debug!("⇧⇧: исправлять нечего");
+            return Ok(());
+        }
+        let focus = (self.hooks.word_focus)();
+        if !self.buf.is_empty() {
+            if self.words.focus() == focus.as_deref() {
+                return self.fix_word(focus.as_deref());
+            }
+            self.suspend_word();
+            self.reset("фокус сменился");
+        }
+        if let Some(focus) = focus
+            && let Some(word) = self.take_matching_word(&focus)
+        {
+            self.fix_saved_word(word)?;
+        }
+        Ok(())
+    }
+
+    fn fix_word(&mut self, focus: Option<&str>) -> Result<()> {
         let undo = self.buf.is_segment();
         let start = match self.buf.fix_start(self.cfg.max_word_len) {
             Ok(start) => start,
@@ -509,11 +572,24 @@ impl Engine {
             );
             return Ok(());
         }
+        self.check_word_focus(focus)?;
+        let expected = focus.and_then(|_| self.active_word_text(start, source));
+        if let (Some(focus), Some(expected)) = (focus, &expected)
+            && !(self.hooks.word_suffix_matches)(focus, expected)
+        {
+            self.reset("текст у курсора изменился");
+            return Ok(());
+        }
         self.switch(target)?;
+        self.check_word_focus(focus)?;
         self.terminal.clear_typed();
         self.keys.backspace(count)?;
+        self.check_word_focus(focus)?;
         self.keys.type_strokes(&self.buf.strokes()[start..])?;
         self.buf.retyped(start, target);
+        if let Some(focus) = focus {
+            self.resume_word(focus.to_owned());
+        }
         self.switched_to(target);
         let kind = if undo {
             ActionKind::Undo
@@ -526,6 +602,62 @@ impl Engine {
             self.label(source),
             self.label(target)
         );
+        Ok(())
+    }
+
+    fn fix_saved_word(&mut self, word: SavedWord) -> Result<()> {
+        let Some(source) = word.strokes[0].layout else {
+            return Ok(());
+        };
+        let Some(target) = self.next_layout(Some(source))? else {
+            return Ok(());
+        };
+        if self.codes.get(source) != Some(&word.layout_code)
+            || self.word_caps_on()
+            || !self.can_retype_word(target, &word.strokes)
+        {
+            return Ok(());
+        }
+        let Some(current) = self.backend.current()? else {
+            return Ok(());
+        };
+        self.check_word_focus(Some(&word.focus))?;
+        self.switch_from(Some(current), target)?;
+        self.layout_dirty = true;
+        if !word.is_fresh((self.hooks.clock)())
+            || !(self.hooks.word_matches)(&word.focus, &word.expected)
+            || !word.is_fresh((self.hooks.clock)())
+        {
+            return Ok(());
+        }
+        let count = word.strokes.len();
+        self.keys.backspace(count)?;
+        self.check_word_focus(Some(&word.focus))?;
+        self.keys.type_strokes(&word.strokes)?;
+        for stroke in word.strokes {
+            self.buf.push(Stroke {
+                layout: Some(target),
+                ..stroke
+            });
+        }
+        self.resume_word(word.focus);
+        self.switched_to(Some(target));
+        self.record(ActionKind::Word, count, Some(source), Some(target));
+        info!(
+            "слово: {count} нажатий, {} → {}",
+            self.label(Some(source)),
+            self.label(Some(target))
+        );
+        Ok(())
+    }
+
+    fn check_word_focus(&mut self, focus: Option<&str>) -> Result<()> {
+        if let Some(focus) = focus
+            && (self.hooks.word_focus)().as_deref() != Some(focus)
+        {
+            self.layout_dirty = true;
+            bail!("фокус сменился во время исправления слова");
+        }
         Ok(())
     }
 
@@ -746,6 +878,10 @@ impl Engine {
                 // Повторный ⇧⇧ переведёт фрагмент в следующую раскладку: при
                 // двух раскладках — обратно, при трёх — по кругу.
                 self.buf.set_segment(strokes);
+                self.words.clear_active();
+                if let Some(focus) = (self.hooks.word_focus)() {
+                    self.resume_word(focus);
+                }
             }
             _ => self.reset("выделение заменено"),
         }

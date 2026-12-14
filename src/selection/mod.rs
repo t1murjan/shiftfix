@@ -9,10 +9,15 @@
 //! Выбор делается на ходу и пересматривается, если сеанс сменился: служба
 //! может стартовать раньше сеанса или пережить его перезапуск.
 
+mod accessibility;
 mod clipboard;
 mod compat;
 pub(crate) mod wayland;
 pub mod x11;
+
+pub(crate) use accessibility::{
+    warm_word_focus, word_focus, word_focus_cached, word_matches, word_suffix_matches,
+};
 
 use std::hash::{DefaultHasher, Hash, Hasher};
 use std::sync::Arc;
