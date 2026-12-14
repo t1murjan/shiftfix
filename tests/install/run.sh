@@ -333,7 +333,37 @@ scenario 37-install-with-sudo 0 './install.sh'
 # install.sh --uninstall — это uninstall.sh с теми же параметрами; --keep-build
 # оставляет сборку и при --purge.
 scenario 38-uninstall-via-install-keep-build 0 './install.sh --uninstall --yes --purge --keep-build &&
-    ls target/release'
+    ls target/release-local'
+
+# Cargo сообщает путь к обоим бинарникам в каталоге сборки с пробелом.
+# shellcheck disable=SC2016 # $PWD — каталог проекта в as_user.
+scenario 39-custom-target-dir 0 'CARGO_TARGET_DIR="$PWD/custom target" ./install.sh &&
+    grep -Fx "build --profile release-local --bins --locked --message-format=json-render-diagnostics" ~/log/cargo.log &&
+    cmp "custom target/release-local/shiftfix" ~/.local/bin/shiftfix &&
+    cmp "custom target/release-local/shiftfix-gui" ~/.local/bin/shiftfix-gui'
+
+# Изменился только бинарник окна. Проверяем его замену и повторную установку:
+# в обоих случаях конфиг, бинарник службы и PID работающей службы те же.
+# shellcheck disable=SC2016 # $FAKE_BUILD задаётся в as_user.
+as_user 'mkdir gui-build && ln -s "$FAKE_BUILD/shiftfix" gui-build/shiftfix &&
+    printf "%s\n" "#!/bin/bash" "exec \"$FAKE_BUILD/shiftfix-gui\" \"\$@\"" >gui-build/shiftfix-gui &&
+    chmod 755 gui-build/shiftfix-gui &&
+    printf "\n# пользовательские настройки\n" >>~/.config/shiftfix/config.toml &&
+    cp ~/.config/shiftfix/config.toml config-before &&
+    systemctl --user start shiftfix.service && rm ~/log/systemctl.log'
+# shellcheck disable=SC2016 # Сценарий выполняется в as_user.
+scenario 40-gui-only-and-repeat 0 '
+    source scripts/common.sh &&
+    daemon=~/.local/bin/shiftfix && gui=~/.local/bin/shiftfix-gui &&
+    daemon_inode=$(stat -c %i "$daemon") && pid=$(cat ~/.fakesd/pid) &&
+    wait_for 50 "$daemon" --status &&
+    FAKE_BUILD="$PWD/gui-build" CARGO_TARGET_DIR="$PWD/custom target" ./install.sh &&
+    cmp gui-build/shiftfix-gui "$gui" && gui_inode=$(stat -c %i "$gui") &&
+    FAKE_BUILD="$PWD/gui-build" CARGO_TARGET_DIR="$PWD/custom target" ./install.sh &&
+    [[ $(stat -c %i "$daemon") == "$daemon_inode" && $(stat -c %i "$gui") == "$gui_inode" &&
+        $(cat ~/.fakesd/pid) == "$pid" ]] && "$daemon" --status &&
+    cmp config-before ~/.config/shiftfix/config.toml &&
+    ! grep -Eq "^--user (start|stop|restart) " ~/log/systemctl.log'
 
 if ((${#unexpected[@]})); then
     echo "Код выхода не тот, что ожидался: ${unexpected[*]}" >&2

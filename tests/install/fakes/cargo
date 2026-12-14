@@ -7,7 +7,15 @@ if [[ -e $HOME/.fakesd/cargo-fail ]]; then
     echo "error[E0425]: поддельная ошибка" >&2
     exit 101
 fi
-out="${CARGO_TARGET_DIR:-target}/release"
+profile=debug
+while (($#)); do
+    case $1 in
+    --release) profile=release ;;
+    --profile) profile=$2; shift ;;
+    esac
+    shift
+done
+out="${CARGO_TARGET_DIR:-target}/$profile"
 mkdir -p "$out"
 for f in shiftfix shiftfix-gui; do
     cmp -s "$FAKE_BUILD/$f" "$out/$f" || cp "$FAKE_BUILD/$f" "$out/$f"
