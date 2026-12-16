@@ -1,0 +1,27 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="960" height="184" viewBox="0 0 960 184"
+     role="img" aria-labelledby="title description">
+  <title id="title">Двойной Shift меняет только выделенный фрагмент</title>
+  <desc id="description">В строке «Lj,hjt enhj, Маша!» выделены первые два слова. После двух нажатий Shift получается «Доброе утро, Маша!».</desc>
+  <rect width="960" height="184" rx="22" fill="#10182d"/>
+  <g font-family="DejaVu Sans, Arial, sans-serif">
+    <g font-size="24" font-weight="700">
+      <text x="36" y="63" fill="#b3c9f9">До</text>
+      <text x="36" y="139" fill="#73e8ce">После</text>
+    </g>
+    <rect x="153" y="25" width="247" height="55" rx="5" fill="#4058a9"/>
+    <g font-family="DejaVu Sans Mono, Liberation Mono, monospace" font-size="36" fill="#edf2ff">
+      <text x="160" y="65">Lj,hjt enhj, Маша!</text>
+      <text x="160" y="141"><tspan fill="#73e8ce">Доброе утро</tspan>, Маша!</text>
+    </g>
+    <g stroke="#8293bd" stroke-width="3" stroke-linecap="round" stroke-linejoin="round" fill="none">
+      <path d="M603 52 H627 Q640 52 640 65 V119 Q640 132 627 132 H605"/>
+      <path d="M616 121 605 132 616 143"/>
+    </g>
+    <rect x="687" y="65" width="153" height="65" rx="13" fill="#394b70"/>
+    <rect x="687" y="58" width="153" height="65" rx="13" fill="#263859" stroke="#798fb7" stroke-width="2"/>
+    <path d="M705 92 719 78 733 92 H726 V103 H712 V92 Z" stroke="#f1f5ff" fill="none"
+          stroke-width="2.5" stroke-linejoin="round"/>
+    <text x="743" y="102" font-size="32" font-weight="700" fill="#f1f5ff">Shift</text>
+    <text x="855" y="103" font-size="35" font-weight="700" fill="#b3c9f9">×2</text>
+  </g>
+</svg>

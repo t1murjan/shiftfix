@@ -1,0 +1,82 @@
+<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink"
+     width="1080" height="296" viewBox="0 0 1080 296" role="img" aria-labelledby="title description">
+  <title id="title">shiftfix · Двойной Shift для Linux</title>
+  <desc id="description">Значок shiftfix и клавиатура с русскими и английскими буквами. Подсвечена левая клавиша Shift.</desc>
+  <defs>
+    <linearGradient id="background" x2="1" y2="0.45">
+      <stop stop-color="#0e162a"/>
+      <stop offset="1" stop-color="#202542"/>
+    </linearGradient>
+    <linearGradient id="accent" x2="1" y2="1">
+      <stop stop-color="#3daee9"/>
+      <stop offset="1" stop-color="#7c5ce0"/>
+    </linearGradient>
+    <linearGradient id="key" x2="0.8" y2="1">
+      <stop stop-color="#475778"/>
+      <stop offset="1" stop-color="#2a3454"/>
+    </linearGradient>
+    <linearGradient id="edge">
+      <stop stop-color="#233353"/>
+      <stop offset="1" stop-color="#161c33"/>
+    </linearGradient>
+    <clipPath id="frame">
+      <rect width="1080" height="296" rx="26"/>
+    </clipPath>
+    <!-- Грани клавиш опущены на 13 пикселей по вертикали. -->
+    <g id="square">
+      <rect x="-11" y="13" width="100" height="100" rx="15" fill="url(#edge)"/>
+      <rect x="-6" y="7" width="100" height="100" rx="15" fill="url(#edge)"/>
+      <rect width="100" height="100" rx="15" fill="url(#key)" stroke="#667598" stroke-width="2"/>
+    </g>
+    <g id="wide">
+      <rect x="-11" y="13" width="154" height="100" rx="15" fill="url(#edge)"/>
+      <rect x="-6" y="7" width="154" height="100" rx="15" fill="url(#edge)"/>
+      <rect width="154" height="100" rx="15" fill="url(#key)" stroke="#667598" stroke-width="2"/>
+    </g>
+    <g id="shift">
+      <rect x="-11" y="13" width="264" height="100" rx="15" fill="#373495"/>
+      <rect x="-6" y="7" width="264" height="100" rx="15" fill="#373495"/>
+      <rect width="264" height="100" rx="15" fill="url(#accent)" stroke="#8ac4ff" stroke-width="2"/>
+      <path d="M37 53 60 30 83 53 H71 V71 H49 V53 Z" fill="none" stroke="#fff"
+            stroke-width="4" stroke-linejoin="round"/>
+      <text x="100" y="66" fill="#fff" font-size="46" font-weight="700">Shift</text>
+    </g>
+  </defs>
+
+  <g clip-path="url(#frame)" font-family="DejaVu Sans, Arial, sans-serif">
+    <rect width="1080" height="296" fill="url(#background)"/>
+    <!-- Знак приложения из assets/shiftfix.svg. -->
+    <g transform="translate(59 74) scale(1.48)" fill="#fff">
+      <rect x="2.56" y="2.56" width="58.88" height="58.88" rx="14.08" fill="url(#accent)"/>
+      <path d="M24 16 32 33.92 H27.52 V48 H20.48 V33.92 H16 Z"/>
+      <path d="M40 16 48 33.92 H43.52 V48 H36.48 V33.92 H32 Z" fill-opacity="0.85"/>
+    </g>
+    <text x="170" y="154" font-size="90" font-weight="700" letter-spacing="-4" fill="#fafbff">shiftfix</text>
+    <text x="64" y="219" font-size="34" fill="#c6d6ef">Двойной Shift для Linux</text>
+
+    <g transform="matrix(.92 -.49 .78 .59 609 173)" font-size="36" font-weight="600" fill="#edf2ff">
+      <g transform="translate(0 -114)">
+        <use xlink:href="#wide"/>
+        <text x="27" y="62">Caps</text>
+        <use xlink:href="#square" x="168"/>
+        <text x="182" y="43">A</text><text x="218" y="83" fill="#a2b3d2">Ф</text>
+        <use xlink:href="#square" x="282"/>
+        <text x="296" y="43">S</text><text x="332" y="83" fill="#a2b3d2">Ы</text>
+      </g>
+      <use xlink:href="#shift"/>
+      <use xlink:href="#square" x="278"/>
+      <text x="292" y="43">Z</text><text x="328" y="83" fill="#a2b3d2">Я</text>
+      <use xlink:href="#square" x="392"/>
+      <text x="406" y="43">X</text><text x="442" y="83" fill="#a2b3d2">Ч</text>
+      <g transform="translate(0 114)">
+        <use xlink:href="#wide"/>
+        <text x="37" y="62">Ctrl</text>
+        <use xlink:href="#square" x="168"/>
+        <path d="M218 26 242 50 218 74 194 50 Z" stroke-width="4" stroke="#dae5fc" fill="none"/>
+        <use xlink:href="#square" x="282"/>
+        <text x="304" y="62">Alt</text>
+        <use xlink:href="#wide" x="396"/>
+      </g>
+    </g>
+  </g>
+</svg>
