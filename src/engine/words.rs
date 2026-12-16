@@ -265,12 +265,28 @@ impl Engine {
             })
     }
 
-    pub(super) fn active_word_text(&self, start: usize, source: Option<usize>) -> Option<String> {
-        self.render_word(
-            &self.buf.strokes()[start..],
-            source,
-            self.words.active.as_ref()?.caps,
-        )
+    pub(super) fn active_word_texts(&self, start: usize, source: Option<usize>) -> Vec<String> {
+        let Some(active) = &self.words.active else {
+            return Vec::new();
+        };
+        let strokes = &self.buf.strokes()[start..];
+        if source.is_some() {
+            return self
+                .render_word(strokes, source, active.caps)
+                .into_iter()
+                .collect();
+        }
+        let mut texts = Vec::new();
+        // Поиск лишь при неизвестной раскладке. Не блокируем обработку на
+        // произвольно длинном списке из пользовательского конфига.
+        for layout in 0..self.codes.len().min(8) {
+            if let Some(text) = self.render_word(strokes, Some(layout), active.caps)
+                && !texts.contains(&text)
+            {
+                texts.push(text);
+            }
+        }
+        texts
     }
 
     fn render_word(&self, strokes: &[Stroke], source: Option<usize>, caps: bool) -> Option<String> {

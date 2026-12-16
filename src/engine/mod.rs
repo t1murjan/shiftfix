@@ -578,14 +578,17 @@ impl Engine {
         self.check_word_focus(&focus)?;
         let expected = match &focus {
             WordTarget::Editable(focus) => {
-                let Some(expected) = self.active_word_text(start, source) else {
-                    self.reset("неизвестен текст у курсора");
+                // У переключателя через хоткей текущая раскладка может быть
+                // неизвестна. Проверяем, во что эти клавиши могли превратиться
+                // в настроенных раскладках, но доверяем только тексту поля.
+                let Some(expected) = self
+                    .active_word_texts(start, source)
+                    .into_iter()
+                    .find(|text| (self.hooks.word_suffix_matches)(focus, text))
+                else {
+                    self.reset("текст у курсора не подтверждён");
                     return Ok(());
                 };
-                if !(self.hooks.word_suffix_matches)(focus, &expected) {
-                    self.reset("текст у курсора изменился");
-                    return Ok(());
-                }
                 Some(expected)
             }
             WordTarget::Shell(_) => None,

@@ -385,17 +385,40 @@ impl Client {
         cached: &Mutex<Option<String>>,
         context: &mut Context<'_>,
     ) -> Option<String> {
-        let probe = self.probe(query.deadline);
-        let field = self.focus.as_ref().and_then(|object| probe.field(object));
+        let focus = self.focus.clone();
+        let mut field = focus
+            .as_ref()
+            .and_then(|object| self.probe(query.deadline).field(object));
+        if field.is_none()
+            && let Some(object) = &focus
+            && let Some(delay) = focus_retry_delay(Instant::now(), self.refresh_at, query.deadline)
+        {
+            // Некоторые приложения сообщают о новом объекте раньше, чем
+            // выставляют ему состояние фокуса. Не ждём дольше запроса и
+            // проверяем только тот же объект, если фокус снова не менялся.
+            thread::sleep(delay);
+            if self.events(context) != Some(false) {
+                publish(cached, None);
+                return None;
+            }
+            field = self.probe(query.deadline).field(object);
+        }
         let matches = query.expected.as_ref().is_none_or(|expected| {
             field
                 .as_ref()
                 .filter(|field| field.key == expected.key)
-                .is_some_and(|field| probe.matches(field, expected) == Some(true))
+                .is_some_and(|field| {
+                    self.probe(query.deadline).matches(field, expected) == Some(true)
+                })
         });
         let key = self.publish_if_current(cached, context, field);
         matches.then_some(key).flatten()
     }
+}
+
+fn focus_retry_delay(now: Instant, settle: Option<Instant>, deadline: Instant) -> Option<Duration> {
+    let settle = settle?;
+    (now < settle && settle < deadline).then(|| settle - now)
 }
 
 struct Probe<'a> {
@@ -643,6 +666,20 @@ pub(crate) fn unique_occurrence(text: &str, expected: &str, wanted_start: usize)
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_a_recent_observed_focus_event_can_delay_a_probe() {
+        let now = Instant::now();
+        let settle = now + FOCUS_SETTLE;
+        let deadline = now + QUERY_TIME;
+        assert_eq!(
+            focus_retry_delay(now, Some(settle), deadline),
+            Some(FOCUS_SETTLE)
+        );
+        assert_eq!(focus_retry_delay(now, None, deadline), None);
+        assert_eq!(focus_retry_delay(settle, Some(settle), deadline), None);
+        assert_eq!(focus_retry_delay(now, Some(deadline), deadline), None);
+    }
 
     #[test]
     fn word_offsets_are_character_offsets_and_include_spaces() {

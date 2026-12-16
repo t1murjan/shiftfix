@@ -28,6 +28,7 @@ struct World {
     word_terminal: Option<TerminalInput>,
     lose_word_focus_on_switch: bool,
     lose_word_focus_on_backspace: bool,
+    replace_word_while_toggling: Option<&'static str>,
     terminal: Option<TerminalInput>,
     terminal_queries: Cell<usize>,
     lose_terminal_on_switch: bool,
@@ -209,6 +210,9 @@ impl Backend for FakeBackend {
     fn toggle(&mut self, _keys: &mut dyn Keys) -> Result<()> {
         let mut w = self.world()?;
         w.cur = (w.cur + 1) % w.layouts.len();
+        if let Some(text) = w.replace_word_while_toggling.take() {
+            w.set_text(text);
+        }
         Ok(())
     }
 }
@@ -340,6 +344,7 @@ impl Rig {
             }),
             lose_word_focus_on_switch: false,
             lose_word_focus_on_backspace: false,
+            replace_word_while_toggling: None,
             terminal: None,
             terminal_queries: Cell::new(0),
             lose_terminal_on_switch: false,
@@ -1981,4 +1986,86 @@ fn an_unverified_selection_does_not_seed_the_confirmed_word_buffer() {
             .collect::<Vec<_>>(),
         ["bs 3"]
     );
+}
+
+#[test]
+fn hotkey_layout_still_corrects_a_verified_word_with_no_selection() {
+    for (initial, typed, expected) in [(0, "ghbdtn", "привет"), (1, "руддщ", "hello")] {
+        let mut r = Rig::build(&["us", "ru"], SelectionMethod::Paste, false);
+        r.focus_word_field("editor field", "aa  zz");
+        {
+            let mut w = r.w.borrow_mut();
+            w.cur = initial;
+            w.cursor = 3;
+        }
+        r.type_text(typed);
+        assert!(r.w.borrow().sel.is_none());
+        r.shift2();
+        r.assert_shows(&format!("aa {expected} zz"), 1 - initial);
+        assert_eq!(r.eng.actions()[0].kind, ActionKind::Word);
+    }
+}
+
+#[test]
+fn hotkey_layout_does_not_correct_an_unverified_suffix() {
+    let mut r = Rig::build(&["us", "ru"], SelectionMethod::Paste, false);
+    r.focus_word_field("editor field", "");
+    r.type_text("ghbdtn");
+    r.w.borrow_mut().set_text("KEEPZZ");
+    r.shift2();
+    r.assert_shows("KEEPZZ", 0);
+    assert_eq!(r.w.borrow().cur, 0);
+}
+
+#[test]
+fn selecting_still_works_with_an_unknown_current_layout() {
+    let mut r = Rig::build(&["us", "ru"], SelectionMethod::Type, false);
+    r.focus_word_field("editor field", "");
+    r.select_text("ghbdtn");
+    r.shift2();
+    r.assert_shows("привет", 1);
+    assert_eq!(r.eng.actions()[0].kind, ActionKind::Selection);
+}
+
+#[test]
+fn hotkey_word_rechecks_the_same_suffix_after_switching() {
+    let mut r = Rig::build(&["us", "ru"], SelectionMethod::Paste, false);
+    r.focus_word_field("editor field", "");
+    r.type_text("ghbdtn");
+    r.w.borrow_mut().replace_word_while_toggling = Some("KEEPZZ");
+    r.shift2();
+    r.assert_shows("KEEPZZ", 1);
+    assert_eq!(r.emitted(), 0);
+    assert!(r.eng.actions().is_empty());
+}
+
+#[test]
+fn a_shell_without_atspi_can_retype_a_word_but_opencode_needs_a_selection() {
+    for app in [TerminalApp::Shell, TerminalApp::OpenCode] {
+        let mut r = Rig::new();
+        r.terminal(app);
+        let input = r.w.borrow().terminal;
+        r.w.borrow_mut().word_terminal = input;
+        r.type_text("aa ghbdtn");
+        r.shift2();
+        if app == TerminalApp::Shell {
+            r.assert_shows("aa привет", 1);
+            assert_eq!(r.w.borrow().log, ["bs 6", "type 6"]);
+        } else {
+            r.assert_shows("aa ghbdtn", 0);
+            assert_eq!(r.emitted(), 0);
+            // The TUI PID proves the active PTY, not which widget owns its
+            // input. Explicit input selection still uses the separate path.
+            r.press(KeyCode::KEY_ENTER);
+            r.w.borrow_mut().set_text("");
+            r.type_text("aa ghbdtn");
+            for _ in 0..6 {
+                r.press_with(&[LS], KeyCode::KEY_LEFT);
+            }
+            r.w.borrow_mut().sel = Some((3, 9));
+            r.shift2();
+            r.assert_shows("aa привет", 1);
+            assert_eq!(r.w.borrow().log, ["type 6"]);
+        }
+    }
 }
