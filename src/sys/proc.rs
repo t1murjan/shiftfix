@@ -170,16 +170,21 @@ pub(crate) fn feed(cmd: &str, args: &[&str], input: &[u8]) -> Result<()> {
     Ok(())
 }
 
-/// Запустить в фоне и забыть (процесс дожидается отдельный поток, без зомби).
-pub fn spawn_detached(cmd: impl AsRef<std::ffi::OsStr>, args: &[&str]) -> Result<()> {
+/// Запустить независимый от терминала процесс с переменными сессии.
+pub fn spawn_background(cmd: impl AsRef<std::ffi::OsStr>, args: &[&str]) -> Result<Child> {
     let program = cmd.as_ref().to_string_lossy().into_owned();
-    let mut child = session_command(cmd)
+    session_command(cmd)
         .args(args)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null())
         .spawn()
-        .with_context(|| format!("{program}: не запускается"))?;
+        .with_context(|| format!("{program}: не запускается"))
+}
+
+/// Запустить в фоне и забыть (процесс дожидается отдельный поток, без зомби).
+pub fn spawn_detached(cmd: impl AsRef<std::ffi::OsStr>, args: &[&str]) -> Result<()> {
+    let mut child = spawn_background(cmd, args)?;
     thread::spawn(move || child.wait());
     Ok(())
 }

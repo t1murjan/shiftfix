@@ -44,7 +44,9 @@ impl WlClipboard {
         }
         Some(
             String::from_utf8_lossy(&list.stdout)
-                .split_whitespace()
+                .lines()
+                .map(str::trim)
+                .filter(|t| !t.is_empty())
                 .map(String::from)
                 .collect(),
         )
@@ -64,6 +66,7 @@ impl WlClipboard {
 
 impl Clipboard for WlClipboard {
     const TEXT: &str = UTF8;
+    const PLAIN_ALIASES: bool = true;
 
     fn types(&self) -> Option<Vec<String>> {
         self.list_types(false)
@@ -78,8 +81,7 @@ impl Clipboard for WlClipboard {
     }
 
     fn clear(&self) -> Result<()> {
-        let _ = run(&self.wl_copy, &["--clear"], TIMEOUT);
-        Ok(())
+        run(&self.wl_copy, &["--clear"], TIMEOUT)?.check("не удалось очистить буфер обмена")
     }
 }
 
@@ -174,13 +176,18 @@ pub(super) mod tests {
 [ -f "$d/$sel" ] || { echo "Nothing is copied" >&2; exit 1; }
 if [ "$1" = "--list-types" ]; then cat "$d/$sel.types"; exit 0; fi
 [ "$1" = "--no-newline" ] && [ "$2" = "--type" ] || exit 2
-grep -qx "$3" "$d/$sel.types" || { echo "no type $3" >&2; exit 1; }
+grep -Fqx -- "$3" "$d/$sel.types" || { echo "no type $3" >&2; exit 1; }
+if [ "$3" = STRING ] && [ -f "$d/other-string" ]; then cat "$d/other-string"; exit 0; fi
 cat "$d/$sel""#;
         let copy = r#"d="$(dirname "$0")"
 if [ "$1" = "--clear" ]; then rm -f "$d/clip" "$d/clip.types"; exit 0; fi
 [ "$1" = "--type" ] || exit 2
 [ "$2" = image/bmp ] && { echo "не удалось" >&2; exit 1; }
-cat > "$d/clip"; printf '%s\n' "$2" > "$d/clip.types""#;
+cat > "$d/clip"
+if [ "$2" = text/plain\;charset=utf-8 ] && [ -f "$d/plain-aliases" ]; then
+    printf '%s\n' text/plain 'text/plain;charset=utf-8' TEXT STRING UTF8_STRING > "$d/clip.types"
+else printf '%s\n' "$2" > "$d/clip.types"
+fi"#;
         (
             write_script(dir, "wl-paste", paste),
             write_script(dir, "wl-copy", copy),
@@ -246,16 +253,45 @@ cat > "$d/clip"; printf '%s\n' "$2" > "$d/clip.types""#;
         assert_eq!(app.pasted.last().unwrap(), "ещё");
         assert!(!dir.join("clip").exists());
 
-        // Пароль из менеджера паролей обратно не кладётся.
+        // Пароль из менеджера паролей не читаем и не заменяем.
         fs::write(dir.join("clip"), "s3cret").unwrap();
         fs::write(
             dir.join("clip.types"),
             "text/plain;charset=utf-8\nx-kde-passwordManagerHint\n",
         )
         .unwrap();
-        clip.paste("и ещё", &mut app).unwrap();
-        assert_eq!(app.pasted.last().unwrap(), "и ещё");
-        assert!(!dir.join("clip").exists(), "пароль не вернулся в буфер");
+        assert!(clip.paste("и ещё", &mut app).is_err());
+        assert_eq!(app.pasted, ["Привет мир", "ещё"]);
+        assert_eq!(fs::read_to_string(dir.join("clip")).unwrap(), "s3cret");
+    }
+
+    #[test]
+    fn restores_every_supported_plain_alias_but_not_differing_payloads() {
+        let dir = TempDir::new("clip-aliases");
+        let mut clip = clipboard(&dir);
+        let aliases = "text/plain\ntext/plain;charset=utf-8\nTEXT\nSTRING\nUTF8_STRING\n";
+        fs::write(dir.join("plain-aliases"), "").unwrap();
+        fs::write(dir.join("clip"), "original").unwrap();
+        fs::write(dir.join("clip.types"), aliases).unwrap();
+        let mut app = App::new(&dir);
+        clip.paste("Привет", &mut app).unwrap();
+        assert_eq!(app.pasted, ["Привет"]);
+        assert_eq!(fs::read_to_string(dir.join("clip.types")).unwrap(), aliases);
+        for mime in aliases.lines() {
+            assert_eq!(
+                clip.read(mime).as_deref(),
+                Some(b"original".as_slice()),
+                "{mime}"
+            );
+        }
+        fs::write(dir.join("other-string"), "different bytes").unwrap();
+        assert!(clip.paste("more", &mut app).is_err());
+        assert_eq!(app.pasted, ["Привет"]);
+        assert_eq!(
+            clip.read("STRING").as_deref(),
+            Some(b"different bytes".as_slice())
+        );
+        assert_eq!(clip.read(UTF8).as_deref(), Some(b"original".as_slice()));
     }
 
     #[test]

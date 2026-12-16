@@ -8,10 +8,18 @@ const RETENTION: f64 = 30.0;
 const SESSION_CHECK_INTERVAL: f64 = 1.0;
 
 struct ActiveWord {
-    focus: Option<String>,
+    target: Option<WordTarget>,
     typed_at: f64,
     can_save: bool,
     caps: bool,
+}
+
+/// Окна недостаточно для идентификации поля. Исключение — подтверждённая
+/// интерактивная оболочка, куда выбранное окно направляет ввод через один PTY.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) enum WordTarget {
+    Editable(String),
+    Shell(TerminalInput),
 }
 
 pub(super) struct SavedWord {
@@ -37,7 +45,14 @@ pub(super) struct Words {
 
 impl Words {
     pub(super) fn focus(&self) -> Option<&str> {
-        self.active.as_ref()?.focus.as_deref()
+        match self.target()? {
+            WordTarget::Editable(focus) => Some(focus),
+            WordTarget::Shell(_) => None,
+        }
+    }
+
+    pub(super) fn target(&self) -> Option<&WordTarget> {
+        self.active.as_ref()?.target.as_ref()
     }
 
     pub(super) fn clear_active(&mut self) {
@@ -74,7 +89,13 @@ impl Engine {
             self.words.focus()?;
             (self.hooks.word_focus)()
         });
-        if self.words.focus() != current.as_deref() {
+        let changed = match self.words.target() {
+            Some(WordTarget::Shell(input)) => {
+                current.is_some() || (self.hooks.word_terminal)() != Some(*input)
+            }
+            _ => self.words.focus() != current.as_deref(),
+        };
+        if changed {
             self.suspend_word();
             self.layout_dirty = true;
             self.reset("фокус сменился");
@@ -90,8 +111,13 @@ impl Engine {
             }
             let caps = focus.is_some() && self.word_caps_on();
             let can_save = focus.is_some() && !caps;
+            let target = focus.map(WordTarget::Editable).or_else(|| {
+                (self.hooks.word_terminal)()
+                    .filter(|input| input.app == TerminalApp::Shell)
+                    .map(WordTarget::Shell)
+            });
             self.words.active = Some(ActiveWord {
-                focus,
+                target,
                 typed_at: now,
                 can_save,
                 caps,
@@ -134,7 +160,7 @@ impl Engine {
 
     pub(super) fn suspend_word(&mut self) {
         let Some(ActiveWord {
-            focus: Some(focus),
+            target: Some(WordTarget::Editable(focus)),
             typed_at,
             can_save: true,
             ..
@@ -200,14 +226,32 @@ impl Engine {
         !self.words.saved.is_empty()
     }
 
-    pub(super) fn resume_word(&mut self, focus: String) {
+    pub(super) fn resume_word(&mut self, target: WordTarget) {
         let caps = self.word_caps_on();
+        let can_save = matches!(target, WordTarget::Editable(_)) && !caps;
         self.words.active = Some(ActiveWord {
-            focus: Some(focus),
+            target: Some(target),
             typed_at: (self.hooks.clock)(),
-            can_save: !caps,
+            can_save,
             caps,
         });
+    }
+
+    pub(super) fn current_word_target(&self) -> Option<WordTarget> {
+        (self.hooks.word_focus)()
+            .map(WordTarget::Editable)
+            .or_else(|| {
+                (self.hooks.word_terminal)()
+                    .filter(|input| input.app == TerminalApp::Shell)
+                    .map(WordTarget::Shell)
+            })
+    }
+
+    pub(super) fn active_word_is_recent(&self) -> bool {
+        self.words
+            .active
+            .as_ref()
+            .is_some_and(|word| (self.hooks.clock)() < word.typed_at + RETENTION)
     }
 
     pub(super) fn can_retype_word(&self, target: usize, strokes: &[Stroke]) -> bool {

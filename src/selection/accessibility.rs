@@ -31,6 +31,9 @@ const MAX_PARENTS: usize = 24;
 const MAX_EVENTS: usize = 64;
 const MAX_REPLY: usize = 64 * 1024;
 const MAX_WORD: usize = 256;
+/// Не считываем документы целиком: восстановление слова возможно только
+/// там, где можно проверить уникальность, ничего не запоминая о поле.
+const MAX_FIELD_CHARS: i32 = 4096;
 
 const ACTIVE: u64 = 1 << 1;
 const DEFUNCT: u64 = 1 << 6;
@@ -574,11 +577,21 @@ impl Probe<'_> {
         let start = caret
             .checked_sub(expected.length)
             .filter(|&start| start >= 0)?;
-        let needs_boundary = start > 0 && expected.require_boundary;
-        let range_start = start - i32::from(needs_boundary);
-        let text: String = self.read(&field.object, TEXT, "GetText", &(range_start, caret))?;
+        let matched = if expected.require_boundary {
+            let count: i32 = self.property(&field.object, TEXT, "CharacterCount")?;
+            if !(caret..=MAX_FIELD_CHARS).contains(&count) {
+                return None;
+            }
+            let text: String = self.read(&field.object, TEXT, "GetText", &(0, count))?;
+            text.chars().count() == count as usize
+                && unique_occurrence(&text, &expected.text, start as usize)
+                && self.property::<i32>(&field.object, TEXT, "CharacterCount")? == count
+        } else {
+            let text: String = self.read(&field.object, TEXT, "GetText", &(start, caret))?;
+            text == expected.text
+        };
         Some(
-            matching_context(&text, &expected.text, needs_boundary)
+            matched
                 && self.caret(&field.object)? == caret
                 && self.editable(&field.object)?
                 && self.active(&field.window)?,
@@ -600,13 +613,31 @@ fn text_length(expected: &str, require_boundary: bool) -> Option<i32> {
     (length <= MAX_WORD).then_some(length as i32)
 }
 
-fn matching_context(text: &str, expected: &str, needs_boundary: bool) -> bool {
-    if needs_boundary {
-        let mut chars = text.chars();
-        chars.next().is_some_and(char::is_whitespace) && chars.as_str() == expected
-    } else {
-        text == expected
+/// Ищем во всём поле, а не только перед курсором: иначе после возврата
+/// одинаковое слово в другой строке выглядело бы тем же самым.
+pub(crate) fn unique_occurrence(text: &str, expected: &str, wanted_start: usize) -> bool {
+    let (mut boundary, mut found) = (true, false);
+    let bare_word = expected.trim_end_matches(' ');
+    for (offset, (byte, ch)) in text.char_indices().enumerate() {
+        if let Some(suffix) = text[byte..].strip_prefix(bare_word) {
+            // Даже совпадение внутри другого фрагмента — повод отказаться:
+            // курсор мог стоять после набранного слова посреди строки.
+            if found
+                || offset != wanted_start
+                || !boundary
+                || suffix
+                    .chars()
+                    .next()
+                    .is_some_and(|c| c.is_alphanumeric() || c == '_')
+                || !text[byte..].starts_with(expected)
+            {
+                return false;
+            }
+            found = true;
+        }
+        boundary = ch.is_whitespace();
     }
+    found
 }
 
 #[cfg(test)]
@@ -626,14 +657,19 @@ mod tests {
     }
 
     #[test]
-    fn suffix_must_match_exactly_and_start_at_a_word_boundary_for_recovery() {
-        assert!(matching_context("Привет  ", "Привет  ", false));
-        assert!(matching_context(" Привет  ", "Привет  ", true));
-        assert!(matching_context("\nПривет  ", "Привет  ", true));
-        assert!(!matching_context("яПривет  ", "Привет  ", true));
-        assert!(!matching_context("!Привет  ", "Привет  ", true));
-        assert!(!matching_context("Привет  ", "Привет  ", true));
-        assert!(!matching_context(" Привет ", "Привет  ", true));
-        assert!(!matching_context(" Привет  лишнее", "Привет  ", true));
+    fn recovery_needs_exact_character_offset_and_one_whole_word() {
+        assert!(unique_occurrence("Привет  ", "Привет  ", 0));
+        assert!(unique_occurrence("é Привет  last", "Привет  ", 2));
+        assert!(unique_occurrence("other\nПривет", "Привет", 6));
+        assert!(!unique_occurrence("Привет other Привет", "Привет", 0));
+        assert!(!unique_occurrence("Привет other Привет", "Привет", 13));
+        assert!(!unique_occurrence("Привет other Привет  ", "Привет  ", 13));
+        assert!(!unique_occurrence("яПривет  ", "Привет  ", 1));
+        assert!(!unique_occurrence("Приветx", "Привет", 0));
+        assert!(unique_occurrence("Привет,", "Привет", 0));
+        assert!(!unique_occurrence("Привет, Привет", "Привет", 8));
+        assert!(!unique_occurrence("aПриветx Привет", "Привет", 9));
+        assert!(!unique_occurrence(" Привет ", "Привет  ", 1));
+        assert!(!unique_occurrence(" Привет", "Привет", 0));
     }
 }

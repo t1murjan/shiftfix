@@ -106,10 +106,19 @@ pub fn request(req: &Request) -> Result<Response> {
 }
 
 pub(crate) fn request_at(path: &Path, req: &Request) -> Result<Response> {
+    request_at_with_timeout(path, req, TIMEOUT)
+}
+
+/// Запрос со своим временем ожидания ответа, например при проверке запуска.
+pub fn request_with_timeout(req: &Request, timeout: Duration) -> Result<Response> {
+    request_at_with_timeout(&socket_path(), req, timeout)
+}
+
+fn request_at_with_timeout(path: &Path, req: &Request, timeout: Duration) -> Result<Response> {
     let mut stream = UnixStream::connect(path)
         .with_context(|| format!("служба не отвечает ({})", path.display()))?;
-    stream.set_read_timeout(Some(TIMEOUT))?;
-    stream.set_write_timeout(Some(TIMEOUT))?;
+    stream.set_read_timeout(Some(timeout))?;
+    stream.set_write_timeout(Some(timeout))?;
     let mut line = serde_json::to_string(req)?;
     line.push('\n');
     stream.write_all(line.as_bytes())?;

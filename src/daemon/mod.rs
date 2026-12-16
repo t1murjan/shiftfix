@@ -118,6 +118,7 @@ pub fn run(path: PathBuf, cfg: Config, version: &'static str) -> Result<()> {
             guard: Box::new(move || session::blocked(&mut logind)),
             word_focus: Box::new(selection::word_focus),
             word_focus_cached: Box::new(selection::word_focus_cached),
+            word_terminal: Box::new(selection::focused_terminal_input),
             word_matches: Box::new(selection::word_matches),
             word_suffix_matches: Box::new(selection::word_suffix_matches),
         },
@@ -443,10 +444,11 @@ mod tests {
                 caps_on: Box::new(|| false),
                 clock: Box::new(monotonic),
                 guard: Box::new(|| None),
-                word_focus: Box::new(|| None),
-                word_focus_cached: Box::new(|| None),
+                word_focus: Box::new(|| Some("поле проверки".into())),
+                word_focus_cached: Box::new(|| Some("поле проверки".into())),
+                word_terminal: Box::new(|| None),
                 word_matches: Box::new(|_, _| false),
-                word_suffix_matches: Box::new(|_, _| false),
+                word_suffix_matches: Box::new(|_, _| true),
             },
         );
         Daemon::new(path, cfg, engine, registry, tx, Active::default(), "1.2.3")

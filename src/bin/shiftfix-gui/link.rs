@@ -2,6 +2,7 @@
 
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::process::Child;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, RecvTimeoutError, Sender};
 use std::sync::{Arc, Mutex};
@@ -145,7 +146,6 @@ impl Link {
             };
             let toast = toast.result_of(id);
             let _ = toasts.send(toast);
-            thread::sleep(Duration::from_millis(600)); // дать службе подняться
             let _ = wake.send(true);
         });
     }
@@ -310,15 +310,19 @@ pub fn run_service_action(action: ServiceAction) -> Result<String> {
         return run_without_systemd(action);
     }
     match action {
-        ServiceAction::Start => systemctl(&["start", UNIT])?
-            .check("запуск")
-            .map(|()| "Служба запущена".into()),
+        ServiceAction::Start => {
+            systemctl(&["start", UNIT])?.check("запуск")?;
+            wait_for_systemd_service()?;
+            Ok("Служба запущена".into())
+        }
         ServiceAction::Stop => systemctl(&["stop", UNIT])?
             .check("остановка")
             .map(|()| "Служба остановлена".into()),
-        ServiceAction::Restart => systemctl(&["restart", UNIT])?
-            .check("перезапуск")
-            .map(|()| "Служба перезапущена".into()),
+        ServiceAction::Restart => {
+            systemctl(&["restart", UNIT])?.check("перезапуск")?;
+            wait_for_systemd_service()?;
+            Ok("Служба перезапущена".into())
+        }
         ServiceAction::Autostart(true) => systemctl(&["enable", UNIT])?
             .check("автозапуск")
             .map(|()| "Автозапуск включён".into()),
@@ -332,6 +336,7 @@ pub fn run_service_action(action: ServiceAction) -> Result<String> {
                 .with_context(|| format!("не записывается {}", path.display()))?;
             systemctl(&["daemon-reload"])?.check("daemon-reload")?;
             systemctl(&["enable", "--now", UNIT])?.check("включение службы")?;
+            wait_for_systemd_service()?;
             Ok("Служба установлена и запущена".into())
         }
     }
@@ -344,26 +349,116 @@ fn run_without_systemd(action: ServiceAction) -> Result<String> {
                 let _ = ipc::request(&Request::Quit);
                 // Пока прежняя служба держит блокировку, новая сразу выйдет
                 // с «уже запущен».
-                wait_for_unlock(&daemon::lock_path(), Duration::from_secs(5))?;
+                wait_for_unlock(&daemon::lock_path(), STOP_WAIT)?;
             }
-            proc::spawn_detached(daemon_binary(), &[])?;
-            Ok("Служба запущена".into())
+            start_direct()?;
+            Ok(if matches!(action, ServiceAction::Restart) {
+                "Служба перезапущена".into()
+            } else {
+                "Служба запущена".into()
+            })
         }
-        ServiceAction::Stop => ipc::request(&Request::Quit).map(|_| "Служба остановлена".into()),
+        ServiceAction::Stop => {
+            ipc::request(&Request::Quit)?;
+            wait_for_unlock(&daemon::lock_path(), STOP_WAIT)?;
+            Ok("Служба остановлена".into())
+        }
         ServiceAction::Autostart(true) | ServiceAction::Install => {
             let path = autostart_file();
             fs::create_dir_all(path.parent().expect("parent"))?;
             // Тот же текст, что пишет install.sh (`shiftfix --print-autostart`).
             fs::write(&path, service::autostart_text(&daemon_binary()))?;
             if matches!(action, ServiceAction::Install) {
-                proc::spawn_detached(daemon_binary(), &[])?;
+                start_direct().context("автозапуск включён, но запуск службы не подтверждён")?;
+                return Ok("Автозапуск включён, служба запущена".into());
             }
             Ok("Автозапуск включён".into())
         }
         ServiceAction::Autostart(false) => {
-            let _ = fs::remove_file(autostart_file());
+            remove_autostart(&autostart_file())?;
             Ok("Автозапуск выключен".into())
         }
+    }
+}
+
+fn remove_autostart(path: &Path) -> Result<()> {
+    match fs::remove_file(path) {
+        Ok(()) => Ok(()),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(err) => Err(err).with_context(|| format!("не удалось удалить {}", path.display())),
+    }
+}
+
+/// Служба ищет устройства и может ждать повторной проверки прав доступа.
+const START_WAIT: Duration = Duration::from_secs(5);
+const STOP_WAIT: Duration = Duration::from_secs(5);
+const STATUS_WAIT: Duration = Duration::from_millis(300);
+
+fn status_pid() -> Option<u32> {
+    let response = ipc::request_with_timeout(&Request::Status, STATUS_WAIT).ok()?;
+    Some(response.status?.pid).filter(|pid| *pid != 0)
+}
+
+fn start_direct() -> Result<()> {
+    if status_pid().is_some() {
+        return Ok(());
+    }
+    let mut child = proc::spawn_background(daemon_binary(), &[])?;
+    let result = wait_for_child(&mut child, START_WAIT, status_pid);
+    // Даже если ответ запоздал, оставляем службу работать и не оставляем зомби.
+    thread::spawn(move || child.wait());
+    result
+}
+
+fn wait_for_child(
+    child: &mut Child,
+    timeout: Duration,
+    mut status: impl FnMut() -> Option<u32>,
+) -> Result<()> {
+    let deadline = Instant::now() + timeout;
+    loop {
+        if let Some(exit) = child.try_wait()? {
+            bail!("служба завершилась при запуске ({exit})");
+        }
+        let ready = status() == Some(child.id());
+        if let Some(exit) = child.try_wait()? {
+            bail!("служба завершилась при запуске ({exit})");
+        }
+        if ready {
+            return Ok(());
+        }
+        if Instant::now() >= deadline {
+            bail!("служба не подтвердила запуск за {} мс", timeout.as_millis());
+        }
+        thread::sleep(
+            Duration::from_millis(50).min(deadline.saturating_duration_since(Instant::now())),
+        );
+    }
+}
+
+fn wait_for_systemd_service() -> Result<()> {
+    // Type=simple может успешно отчитаться ещё до завершения инициализации.
+    // Ответ должен прийти именно от MainPID юнита, а не от другой копии.
+    let deadline = Instant::now() + START_WAIT;
+    loop {
+        let out = systemctl(&["show", UNIT, "--property=MainPID", "--value"])?;
+        out.check("проверка службы")?;
+        let pid = out
+            .text()
+            .trim()
+            .parse::<u32>()
+            .ok()
+            .filter(|pid| *pid != 0);
+        if pid.is_some() && status_pid() == pid {
+            return Ok(());
+        }
+        if Instant::now() >= deadline {
+            bail!(
+                "служба systemd не подтвердила запуск за {} с",
+                START_WAIT.as_secs()
+            );
+        }
+        thread::sleep(Duration::from_millis(100));
     }
 }
 
@@ -440,6 +535,52 @@ impl Check {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn start_reports_a_real_early_exit_instead_of_success() {
+        let mut child = proc::spawn_background("sh", &["-c", "exit 78"]).unwrap();
+        let err = wait_for_child(&mut child, Duration::from_secs(2), || None).unwrap_err();
+        assert!(err.to_string().contains("78"), "{err:#}");
+        // No child is left behind once try_wait reaped it.
+        assert_eq!(child.try_wait().unwrap().unwrap().code(), Some(78));
+    }
+
+    #[test]
+    fn another_process_cannot_confirm_start_but_the_new_daemon_can() {
+        let mut child = proc::spawn_background("sleep", &["5"]).unwrap();
+        let pid = child.id();
+        let stale = wait_for_child(&mut child, Duration::ZERO, || Some(pid.wrapping_add(1)));
+        let mut polls = 0;
+        let ready = wait_for_child(&mut child, Duration::from_secs(1), || {
+            polls += 1;
+            (polls >= 2).then_some(pid)
+        });
+        let _ = child.kill();
+        let _ = child.wait();
+        assert!(
+            stale
+                .unwrap_err()
+                .to_string()
+                .contains("не подтвердила запуск")
+        );
+        assert!(ready.is_ok(), "{ready:?}");
+        assert!(polls >= 2);
+    }
+
+    #[test]
+    fn disabling_autostart_checks_real_file_removal_errors() {
+        let dir = crate::testutil::TempDir::new("autostart-remove");
+        let entry = dir.join("shiftfix.desktop");
+        assert!(remove_autostart(&entry).is_ok());
+        fs::create_dir(&entry).unwrap();
+        let err = remove_autostart(&entry).unwrap_err();
+        assert!(entry.exists());
+        assert!(err.to_string().contains("shiftfix.desktop"), "{err:#}");
+        fs::remove_dir(&entry).unwrap();
+        fs::write(&entry, "[Desktop Entry]").unwrap();
+        remove_autostart(&entry).unwrap();
+        assert!(!entry.exists());
+    }
 
     #[test]
     fn journal_error_is_found_by_priority() {

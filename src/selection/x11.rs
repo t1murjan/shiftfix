@@ -230,6 +230,8 @@ mod tests {
 [ "$2" = "-selection" ] && [ "$4" = "-t" ] || exit 2
 sel=$3; [ "$sel" = clipboard ] && sel=clip
 if [ "$1" = "-i" ]; then cat > "$d/$sel"; printf '%s\n' "$5" > "$d/$sel.types"; exit 0; fi
+# Пустой ответ TARGETS в подставной команде — эквивалент проверенного отсутствия владельца.
+if [ "$5" = TARGETS ] && [ ! -f "$d/$sel" ]; then exit 0; fi
 [ -f "$d/$sel" ] || { echo "Error: target $5 not available" >&2; exit 1; }
 if [ "$5" = TARGETS ]; then printf 'TARGETS\n'; cat "$d/$sel.types"; exit 0; fi
 grep -qx "$5" "$d/$sel.types" || { echo "Error: target $5 not available" >&2; exit 1; }
@@ -275,15 +277,15 @@ cat "$d/$sel""#;
         assert_eq!(app.pasted.last().unwrap(), "ещё");
         assert_eq!(fs::read_to_string(dir.join("clip")).unwrap(), "");
 
-        // Пароль из менеджера паролей обратно не кладётся.
+        // Пароль из менеджера паролей не читаем и не заменяем.
         fs::write(dir.join("clip"), "s3cret").unwrap();
         fs::write(
             dir.join("clip.types"),
             "UTF8_STRING\nx-kde-passwordManagerHint\n",
         )
         .unwrap();
-        clip.paste("и ещё", &mut app).unwrap();
-        assert_eq!(app.pasted.last().unwrap(), "и ещё");
-        assert_eq!(fs::read_to_string(dir.join("clip")).unwrap(), "");
+        assert!(clip.paste("и ещё", &mut app).is_err());
+        assert_eq!(app.pasted, ["Привет мир", "ещё"]);
+        assert_eq!(fs::read_to_string(dir.join("clip")).unwrap(), "s3cret");
     }
 }

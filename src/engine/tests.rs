@@ -21,8 +21,11 @@ struct World {
     selection_reads: Vec<(bool, bool)>,
     copy_only: bool,
     focus_changed: bool,
+    locked_clipboard: bool,
+    known_fallback_window: bool,
     word_focus: Option<String>,
     word_focus_queries: Cell<usize>,
+    word_terminal: Option<TerminalInput>,
     lose_word_focus_on_switch: bool,
     lose_word_focus_on_backspace: bool,
     terminal: Option<TerminalInput>,
@@ -48,7 +51,12 @@ impl World {
         self.word_focus.as_deref() == Some(focus)
             && self.sel.is_none()
             && before.strip_suffix(expected).is_some_and(|prefix| {
-                !boundary || prefix.chars().next_back().is_none_or(char::is_whitespace)
+                !boundary
+                    || crate::selection::unique_occurrence(
+                        &self.text(),
+                        expected,
+                        prefix.chars().count(),
+                    )
             })
     }
 
@@ -250,6 +258,11 @@ impl Selection for FakeSelection {
         Ok(())
     }
 
+    fn check_typing_fallback(&self) -> Result<()> {
+        anyhow::ensure!(self.0.borrow().known_fallback_window, "неизвестное окно");
+        self.check_focus()
+    }
+
     fn terminal_input(&self) -> Option<TerminalInput> {
         let w = self.0.borrow();
         w.terminal_queries.set(w.terminal_queries.get() + 1);
@@ -268,6 +281,9 @@ impl Selection for FakeSelection {
     }
 
     fn paste(&mut self, text: &str, keys: &mut dyn Keys) -> Result<()> {
+        if self.0.borrow().locked_clipboard {
+            return Err(crate::selection::ClipboardNotPreservable.into());
+        }
         let (old, paste_keys) = {
             let mut w = self.0.borrow_mut();
             (
@@ -313,8 +329,15 @@ impl Rig {
             selection_reads: Vec::new(),
             copy_only: false,
             focus_changed: false,
+            locked_clipboard: false,
+            known_fallback_window: true,
             word_focus: None,
             word_focus_queries: Cell::new(0),
+            word_terminal: Some(TerminalInput {
+                window: 10,
+                pid: 20,
+                app: TerminalApp::Shell,
+            }),
             lose_word_focus_on_switch: false,
             lose_word_focus_on_backspace: false,
             terminal: None,
@@ -333,6 +356,7 @@ impl Rig {
         let clock = Rc::new(Cell::new(100.0));
         let (cw, ck, gw) = (w.clone(), clock.clone(), w.clone());
         let (focus, cached, matches, suffix) = (w.clone(), w.clone(), w.clone(), w.clone());
+        let word_terminal = w.clone();
         let eng = Engine::new(
             cfg,
             Box::new(FakeBackend(w.clone())),
@@ -348,6 +372,7 @@ impl Rig {
                     w.word_focus.clone()
                 }),
                 word_focus_cached: Box::new(move || cached.borrow().word_focus.clone()),
+                word_terminal: Box::new(move || word_terminal.borrow().word_terminal),
                 word_matches: Box::new(move |focus, expected| {
                     matches.borrow().word_matches(focus, expected, true)
                 }),
@@ -1808,4 +1833,152 @@ fn paused_engine_does_nothing() {
     r.type_text(" ntcn");
     r.shift2();
     assert_eq!(r.text(), "ghbdtn тест");
+}
+
+#[test]
+fn no_word_keys_without_confirmed_origin() {
+    for confirmed_later in [false, true] {
+        let mut r = Rig::new();
+        r.w.borrow_mut().word_terminal = None;
+        r.type_text("ghbdtn");
+        r.w.borrow_mut().set_text("KEEPZZ");
+        if confirmed_later {
+            r.w.borrow_mut().word_focus = Some("newly visible".into());
+        }
+        r.shift2();
+        r.assert_shows("KEEPZZ", 0);
+        assert!(r.eng.actions().is_empty());
+        assert_eq!(r.w.borrow().cur, 0);
+    }
+}
+
+#[test]
+fn terminal_word_needs_same_verified_shell_and_pty() {
+    for change in ["none", "window", "pid", "opencode", "stale", "unchanged"] {
+        let mut r = Rig::new();
+        r.type_text("ghbdtn");
+        let initial = r.w.borrow().word_terminal.unwrap();
+        {
+            let mut w = r.w.borrow_mut();
+            w.word_terminal = match change {
+                "none" => None,
+                "window" => Some(TerminalInput {
+                    window: initial.window + 1,
+                    ..initial
+                }),
+                "pid" => Some(TerminalInput {
+                    pid: initial.pid + 1,
+                    ..initial
+                }),
+                "opencode" => Some(TerminalInput {
+                    app: TerminalApp::OpenCode,
+                    ..initial
+                }),
+                _ => Some(initial),
+            };
+            if !matches!(change, "unchanged" | "stale") {
+                w.set_text("KEEPZZ");
+            }
+        }
+        if change == "stale" {
+            r.clock.set(r.clock.get() + 31.0);
+        }
+        r.shift2();
+        match change {
+            "unchanged" => r.assert_shows("привет", 1),
+            "stale" => r.assert_shows("ghbdtn", 0),
+            _ => r.assert_shows("KEEPZZ", 0),
+        }
+    }
+}
+
+#[test]
+fn an_unfocused_shell_cannot_supply_strokes_to_the_original_shell() {
+    let mut r = Rig::new();
+    r.type_text("ghb");
+    let origin = r.w.borrow().word_terminal.unwrap();
+    {
+        let mut w = r.w.borrow_mut();
+        w.word_terminal = Some(TerminalInput {
+            window: origin.window + 1,
+            ..origin
+        });
+        w.set_text("");
+    }
+    r.type_text("dtn");
+    {
+        let mut w = r.w.borrow_mut();
+        w.word_terminal = Some(origin);
+        w.set_text("ghb");
+    }
+    r.shift2();
+    r.assert_shows("ghb", 0);
+}
+
+#[test]
+fn returning_to_either_identical_occurrence_does_not_replace_it() {
+    for caret in [6, 13] {
+        let mut r = Rig::new();
+        r.focus_word_field("first", "ghbdtn ");
+        r.type_text("ghbdtn");
+        r.alt_tab();
+        r.focus_word_field("second", "");
+        r.focus_word_field("first", "ghbdtn ghbdtn");
+        r.w.borrow_mut().cursor = caret;
+        r.shift2();
+        r.assert_shows("ghbdtn ghbdtn", 0);
+        assert!(r.eng.actions().is_empty());
+    }
+}
+
+#[test]
+fn protected_clipboard_allows_only_a_verified_keyboard_replacement() {
+    for (known_window, selected, expected) in [
+        (true, "ghbdtn", "привет"),
+        (false, "ghbdtn", "ghbdtn"),
+        (true, "ghbdtn\nvbh", "ghbdtn\nvbh"),
+    ] {
+        let mut r = Rig::new();
+        {
+            let mut w = r.w.borrow_mut();
+            w.locked_clipboard = true;
+            w.known_fallback_window = known_window;
+        }
+        r.select_text(selected);
+        r.shift2();
+        r.assert_shows(expected, usize::from(expected != selected));
+        assert_eq!(r.w.borrow().clipboard, "OLD");
+    }
+}
+
+#[test]
+fn an_unverified_selection_does_not_seed_the_confirmed_word_buffer() {
+    let mut r = Rig::new();
+    r.w.borrow_mut().word_terminal = None;
+    r.select_text("ghbdtn");
+    r.shift2();
+    r.assert_shows("привет", 1);
+
+    // Далее подтверждена оболочка, но не известен владелец прежнего текста.
+    {
+        let mut w = r.w.borrow_mut();
+        w.word_terminal = Some(TerminalInput {
+            window: 10,
+            pid: 20,
+            app: TerminalApp::Shell,
+        });
+        w.set_text("KEEP");
+    }
+    r.type_as("vbh", "us");
+    r.shift2();
+    assert!(r.text().starts_with("KEEP"), "{}", r.text());
+    assert_eq!(
+        r.w.borrow()
+            .log
+            .iter()
+            .filter(|line| line.starts_with("bs"))
+            .cloned()
+            .collect::<Vec<_>>(),
+        ["bs 3"]
+    );
 }

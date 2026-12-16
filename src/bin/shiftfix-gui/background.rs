@@ -4,17 +4,10 @@
 //! Окно открывается сразу, только если значка не будет, — иначе до программы
 //! не добраться.
 
-use std::thread;
-use std::time::{Duration, Instant};
-
 use shiftfix::config::{self, Settings};
 use shiftfix::ipc::{self, Request, Status};
 
 use crate::link::{self, ServiceAction};
-
-/// Сколько ждать ответа только что запущенной службы: она ищет устройства, а
-/// если они закрыты правами — ждёт секунду и ищет ещё раз.
-const START_WAIT: Duration = Duration::from_secs(5);
 
 /// Запустить службу, если она не работает, и сказать, нужно ли окно.
 pub fn window_needed() -> bool {
@@ -45,18 +38,7 @@ fn running_service() -> Option<Status> {
         log::warn!("служба не запустилась: {err:#}");
         return None;
     }
-    let deadline = Instant::now() + START_WAIT;
-    while Instant::now() < deadline {
-        thread::sleep(Duration::from_millis(200));
-        if let Some(status) = status() {
-            return Some(status);
-        }
-    }
-    log::warn!(
-        "служба не ответила за {} с после запуска",
-        START_WAIT.as_secs()
-    );
-    None
+    status()
 }
 
 fn status() -> Option<Status> {

@@ -79,6 +79,11 @@ pub trait Selection {
         Ok(())
     }
 
+    /// Не начинать набор вместо вставки без подтверждённого окна.
+    fn check_typing_fallback(&self) -> Result<()> {
+        bail!("фокус окна не подтверждён")
+    }
+
     fn terminal_input(&self) -> Option<TerminalInput> {
         None
     }
@@ -108,6 +113,8 @@ pub(crate) struct Hooks {
     pub word_focus: Box<dyn Fn() -> Option<String>>,
     /// Снимок от наблюдателя фокуса, без запросов к приложению.
     pub word_focus_cached: Box<dyn Fn() -> Option<String>>,
+    /// Подтверждённое терминальное окно и его единственный foreground-процесс.
+    pub word_terminal: Box<dyn Fn() -> Option<TerminalInput>>,
     pub word_matches: WordMatches,
     pub word_suffix_matches: WordMatches,
 }

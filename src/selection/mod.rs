@@ -11,6 +11,7 @@
 
 mod accessibility;
 mod clipboard;
+pub(crate) use clipboard::ClipboardNotPreservable;
 mod compat;
 pub(crate) mod wayland;
 pub mod x11;
@@ -18,6 +19,9 @@ pub mod x11;
 pub(crate) use accessibility::{
     warm_word_focus, word_focus, word_focus_cached, word_matches, word_suffix_matches,
 };
+
+#[cfg(test)]
+pub(crate) use accessibility::unique_occurrence;
 
 use std::hash::{DefaultHasher, Hash, Hasher};
 use std::sync::Arc;
@@ -79,6 +83,7 @@ pub(crate) struct AutoSelection {
     target: Option<FixTarget>,
     before_drag: Option<(Source, u64)>,
     notify: bool,
+    protect_clipboard: bool,
 }
 
 struct FixTarget {
@@ -162,9 +167,13 @@ fn fingerprint(text: &str) -> u64 {
     hasher.finish()
 }
 
+pub(crate) fn focused_terminal_input() -> Option<TerminalInput> {
+    ActiveWindow::current()?.terminal_input()
+}
+
 impl Selection for AutoSelection {
     fn terminal_input(&self) -> Option<TerminalInput> {
-        ActiveWindow::current()?.terminal_input()
+        focused_terminal_input()
     }
 
     fn before_drag(&mut self) {
@@ -208,8 +217,8 @@ impl Selection for AutoSelection {
     fn copy_result(&mut self, text: &str) -> Result<()> {
         self.check_focus()?;
         match self.result_source() {
-            Source::Wayland => clipboard::copy_result(&self.wayland, text)?,
-            Source::X11 => clipboard::copy_result(&self.x11, text)?,
+            Source::Wayland => clipboard::copy_result(&self.wayland, text, self.protect_clipboard)?,
+            Source::X11 => clipboard::copy_result(&self.x11, text, self.protect_clipboard)?,
             Source::None => bail!("буфер обмена сейчас недоступен"),
         }
         if self.notify {
@@ -222,6 +231,12 @@ impl Selection for AutoSelection {
             proc::notify(message, &[]);
         }
         Ok(())
+    }
+
+    fn check_typing_fallback(&self) -> Result<()> {
+        self.focused_window()
+            .context("фокус окна не подтверждён")?
+            .check()
     }
 
     fn paste(&mut self, text: &str, keys: &mut dyn Keys) -> Result<()> {
@@ -250,6 +265,7 @@ pub(crate) fn make(cfg: &Config, active: &Active) -> Option<Box<dyn Selection>> 
             target: None,
             before_drag: None,
             notify: cfg.notify,
+            protect_clipboard: cfg.restore_clipboard,
         }) as Box<dyn Selection>
     })
 }
@@ -464,6 +480,7 @@ mod tests {
             target: None,
             before_drag: None,
             notify: false,
+            protect_clipboard: true,
         }
     }
 

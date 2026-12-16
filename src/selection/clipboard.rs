@@ -10,11 +10,10 @@ use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, ensure};
 use evdev::KeyCode;
-use log::{debug, warn};
+use log::warn;
 
 use crate::config::Config;
 use crate::engine::Keys;
-use crate::sys::env;
 
 pub(super) const TEXT_TYPES: [&str; 5] = [
     "text/plain;charset=utf-8",
@@ -26,64 +25,141 @@ pub(super) const TEXT_TYPES: [&str; 5] = [
 pub(super) const UTF8: &str = "text/plain;charset=utf-8";
 /// Отметка менеджеров паролей (KeePassXC, Bitwarden…): не сохранять в истории.
 const SECRET: &str = "x-kde-passwordmanagerhint";
-/// Признаки скопированных файлов (Dolphin, Nautilus, Thunar…).
-const FILE_MARKERS: [&str; 3] = [
-    "x-special/gnome-copied-files",
-    "application/x-kde4-urilist",
-    "application/x-kde-cutselection",
-];
-
-/// Что вернуть в буфер обмена после вставки.
-#[derive(Debug, PartialEq, Eq)]
-enum Restore {
-    /// Буфер был пуст или в нём пароль — очистить.
-    Clear,
-    /// Вернуть данные этого типа.
-    Type(String),
+fn data_types(types: &[String]) -> impl Iterator<Item = &str> {
+    types.iter().map(String::as_str).filter(|mime| {
+        // Протокольные цели X11 — не полезная нагрузка владельца.
+        !matches!(
+            *mime,
+            "TARGETS" | "TIMESTAMP" | "MULTIPLE" | "SAVE_TARGETS" | "DELETE" | "INSERT_SELECTION"
+        )
+    })
 }
 
-/// Выбрать тип для возврата по списку типов буфера обмена.
-fn restore_plan(types: &[String], gnome: bool) -> Restore {
-    let find = |wanted: &str| types.iter().find(|t| t.eq_ignore_ascii_case(wanted));
-    if find(SECRET).is_some() {
-        return Restore::Clear;
-    }
-    if FILE_MARKERS.iter().any(|m| find(m).is_some()) {
-        let preferred = if gnome {
-            ["x-special/gnome-copied-files", "text/uri-list"]
-        } else {
-            ["text/uri-list", "x-special/gnome-copied-files"]
-        };
-        if let Some(t) = preferred.iter().find_map(|m| find(m)) {
-            return Restore::Type(t.clone());
-        }
-    }
-    let useful = |t: &&String| {
-        let t = t.to_ascii_lowercase();
-        // Служебные цели X11 — не данные.
-        !matches!(
-            t.as_str(),
-            "targets" | "timestamp" | "multiple" | "save_targets" | "delete" | "insert_selection"
-        )
-    };
+fn text_type(types: &[String]) -> Option<&str> {
     TEXT_TYPES
         .iter()
-        .find_map(|m| find(m))
-        .or_else(|| find("image/png"))
-        .or_else(|| types.iter().find(useful))
-        .map_or(Restore::Clear, |t| Restore::Type(t.clone()))
+        .find_map(|mime| types.iter().find(|t| t.eq_ignore_ascii_case(mime)))
+        .map(String::as_str)
+}
+
+#[derive(Debug)]
+pub(crate) struct ClipboardNotPreservable;
+
+impl std::fmt::Display for ClipboardNotPreservable {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("не могу сохранить все форматы буфера обмена, буфер не изменён")
+    }
+}
+
+impl std::error::Error for ClipboardNotPreservable {}
+
+/// В wl-copy одинаковые байты могут подаваться под несколькими именами
+/// обычного текста. Для xclip это один формат, даже если исходный владелец
+/// отдаёт те же байты под другими именами.
+enum Snapshot {
+    Empty,
+    Data {
+        mime: String,
+        data: Vec<u8>,
+        types: Vec<String>,
+    },
+}
+
+impl Snapshot {
+    fn capture<C: Clipboard>(clip: &C) -> Option<Self> {
+        let types = clip.types()?;
+        if types.is_empty() {
+            return clip.types()?.is_empty().then_some(Self::Empty);
+        }
+        let mut formats = data_types(&types).collect::<Vec<_>>();
+        formats.sort_unstable();
+        formats.dedup();
+        let mime = match formats.as_slice() {
+            [mime] if !mime.eq_ignore_ascii_case(SECRET) => *mime,
+            list if clips_plain_aliases::<C>(list) => text_type(&types)?,
+            _ => return None,
+        };
+        let data = clip.read(mime)?;
+        if !formats
+            .iter()
+            .all(|other| *other == mime || clip.read(other).as_deref() == Some(&data))
+        {
+            return None;
+        }
+        let current = clip.types()?;
+        let mut current = data_types(&current).collect::<Vec<_>>();
+        current.sort_unstable();
+        current.dedup();
+        if current != formats || clip.read(mime).as_deref() != Some(&data) {
+            return None;
+        }
+        Some(Self::Data {
+            mime: if formats.len() > 1 { UTF8 } else { mime }.to_owned(),
+            data,
+            types: formats.into_iter().map(str::to_owned).collect(),
+        })
+    }
+
+    fn plain_text(&self) -> Option<&str> {
+        match self {
+            Self::Empty => Some(""),
+            Self::Data { mime, data, .. }
+                if TEXT_TYPES.iter().any(|t| mime.eq_ignore_ascii_case(t)) =>
+            {
+                std::str::from_utf8(data).ok()
+            }
+            Self::Data { .. } => None,
+        }
+    }
+
+    fn restore<C: Clipboard>(&self, clip: &C) -> Result<()> {
+        match self {
+            Self::Empty => clip.clear()?,
+            Self::Data { mime, data, .. } => clip.copy(data, mime)?,
+        }
+        ensure!(
+            wait_until(|| match self {
+                Self::Empty => {
+                    // xclip восстанавливает пустоту пустой строкой, wl-copy — без владельца.
+                    clip.types().is_some_and(|types| types.is_empty()) || published_text(clip, b"")
+                }
+                Self::Data { types, data, .. } => {
+                    clip.types()
+                        .is_some_and(|current| types.iter().all(|fmt| current.contains(fmt)))
+                        && types
+                            .iter()
+                            .all(|fmt| clip.read(fmt).as_deref() == Some(data))
+                }
+            }),
+            "прежний буфер обмена не вернулся вовремя"
+        );
+        Ok(())
+    }
+}
+
+fn clips_plain_aliases<C: Clipboard>(formats: &[&str]) -> bool {
+    C::PLAIN_ALIASES
+        && !formats.is_empty()
+        && formats.iter().all(|mime| {
+            // Ровно те имена, которые wl-copy действительно заново предлагает.
+            matches!(
+                *mime,
+                UTF8 | "text/plain" | "TEXT" | "STRING" | "UTF8_STRING"
+            )
+        })
 }
 
 /// Буфер обмена через внешнюю программу: wl-clipboard или xclip.
 pub(super) trait Clipboard {
     /// Тип, в котором кладётся вставляемый текст.
     const TEXT: &str;
+    const PLAIN_ALIASES: bool = false;
     /// Типы содержимого. Пустой список подтверждает пустой буфер, `None` —
     /// состояние буфера неизвестно.
     fn types(&self) -> Option<Vec<String>>;
     fn read(&self, mime: &str) -> Option<Vec<u8>>;
     fn copy(&self, data: &[u8], mime: &str) -> Result<()>;
-    /// Очистить после вставки (буфер был пуст или в нём был пароль).
+    /// Очистить после вставки (буфер был пуст).
     fn clear(&self) -> Result<()>;
 }
 
@@ -93,40 +169,25 @@ pub(super) fn copy_selection<C: Clipboard>(
     keys: &mut dyn Keys,
     shortcut: &[KeyCode],
 ) -> Result<Option<String>> {
-    let Some((restore, original)) = read_copyable_text(clip) else {
+    let Some(restore) = Snapshot::capture(clip) else {
         return Ok(None);
     };
-
+    let Some(original) = restore.plain_text() else {
+        return Ok(None);
+    };
     keys.combo(shortcut)?;
     let deadline = Instant::now() + Duration::from_millis(350);
     while Instant::now() < deadline {
-        if let Some((copied_kind, copied)) = read_copyable_text(clip)
+        if let Some((kind, copied)) = read_text(clip)
             && copied != original
         {
-            // Некоторые приложения при отсутствии выделения копируют пустую строку.
-            // Вернуть прежний текст можно, пока буфер всё ещё содержит эту строку.
-            if copied.is_empty()
-                && (copied_kind == Restore::Clear
-                    || !read_copyable_text(clip)
-                        .is_some_and(|(kind, text)| kind == copied_kind && text.is_empty()))
-            {
+            // Если приложение очистило буфер, не занимаем его снова.
+            if kind.is_none() || !read_text(clip).is_some_and(|(k, t)| k == kind && t == copied) {
                 return Ok(None);
             }
-            let data = original.as_bytes();
-            restore_clipboard(clip, &restore, data)
+            restore
+                .restore(clip)
                 .context("не удалось вернуть прежний буфер обмена")?;
-            // Следующая вставка должна сохранить исходный буфер, а не только что
-            // скопированное выделение. wl-copy и xclip публикуют данные асинхронно.
-            ensure!(
-                wait_until(|| match &restore {
-                    Restore::Clear => {
-                        clip.types().is_some_and(|types| types.is_empty())
-                            || clip.read(C::TEXT).is_some_and(|data| data.is_empty())
-                    }
-                    Restore::Type(mime) => clip.read(mime).as_deref() == Some(data),
-                }),
-                "прежний буфер обмена не вернулся вовремя"
-            );
             return Ok((!copied.is_empty()).then_some(copied));
         }
         thread::sleep(
@@ -136,39 +197,43 @@ pub(super) fn copy_selection<C: Clipboard>(
     Ok(None)
 }
 
-/// Обычный текст из буфера или пустая строка, если буфер заведомо пуст.
+/// Чтение текста для сравнения, не для последующего возврата. Остальные
+/// форматы не мешают сравнению, но данные с признаком пароля не читаются.
 pub(super) fn plain_text<C: Clipboard>(clip: &C) -> Option<String> {
-    read_copyable_text(clip).map(|(_, text)| text)
+    read_text(clip).map(|(_, text)| text)
 }
 
-/// Запомнить формат и данные, только если буфер можно безопасно восстановить.
-fn read_copyable_text<C: Clipboard>(clip: &C) -> Option<(Restore, String)> {
+fn read_text<C: Clipboard>(clip: &C) -> Option<(Option<String>, String)> {
     let types = clip.types()?;
+    if types.is_empty() {
+        return Some((None, String::new()));
+    }
     if types.iter().any(|mime| {
         mime.eq_ignore_ascii_case(SECRET)
-            || FILE_MARKERS
-                .iter()
-                .any(|marker| mime.eq_ignore_ascii_case(marker))
+            || [
+                "x-special/gnome-copied-files",
+                "application/x-kde4-urilist",
+                "application/x-kde-cutselection",
+            ]
+            .iter()
+            .any(|marker| mime.eq_ignore_ascii_case(marker))
     }) {
         return None;
     }
-    let plan = restore_plan(&types, false);
-    let data = match &plan {
-        Restore::Clear if types.is_empty() => String::new(),
-        Restore::Type(mime)
-            if TEXT_TYPES
-                .iter()
-                .any(|text| mime.eq_ignore_ascii_case(text)) =>
-        {
-            String::from_utf8(clip.read(mime)?).ok()?
-        }
-        Restore::Clear | Restore::Type(_) => return None,
-    };
-    Some((plan, data))
+    let mime = text_type(&types)?;
+    Some((
+        Some(mime.to_owned()),
+        String::from_utf8(clip.read(mime)?).ok()?,
+    ))
 }
 
 /// Положить исправленный текст в буфер обмена и дождаться его готовности.
-pub(super) fn copy_result<C: Clipboard>(clip: &C, text: &str) -> Result<()> {
+pub(super) fn copy_result<C: Clipboard>(clip: &C, text: &str, protect: bool) -> Result<()> {
+    // Здесь пользователь получает результат в буфере, а не временную вставку.
+    // Но не заменяем прежний богатый формат или пароль при включённой защите.
+    if protect && Snapshot::capture(clip).is_none_or(|saved| saved.plain_text().is_none()) {
+        return Err(ClipboardNotPreservable.into());
+    }
     let data = text.as_bytes();
     clip.copy(data, C::TEXT)?;
     wait_for_text(clip, data)
@@ -201,51 +266,45 @@ impl Paste {
     /// Положить текст в буфер обмена, нажать «вставить» и вернуть прежнее
     /// содержимое буфера.
     pub fn run<C: Clipboard>(&self, clip: &C, text: &str, keys: &mut dyn Keys) -> Result<()> {
-        let saved = self.restore.then(|| {
-            let plan = match clip.types() {
-                None => Restore::Clear,
-                Some(types) => restore_plan(&types, is_gnome()),
-            };
-            match plan {
-                Restore::Type(mime) => match clip.read(&mime) {
-                    Some(data) => (Restore::Type(mime), data),
-                    None => (Restore::Clear, Vec::new()),
-                },
-                Restore::Clear => (Restore::Clear, Vec::new()),
-            }
-        });
+        let saved = if self.restore {
+            Some(Snapshot::capture(clip).ok_or(ClipboardNotPreservable)?)
+        } else {
+            None
+        };
         let data = text.as_bytes();
         clip.copy(data, C::TEXT)?;
-        let pasted = wait_for_text(clip, data).and_then(|()| {
+        let pasted = (|| {
+            ensure!(
+                wait_until(|| published_text(clip, data)),
+                "буфер обмена не обновился вовремя"
+            );
             let pasted = keys.combo(&self.keys);
             // Приложение забирает данные асинхронно.
             thread::sleep(self.restore_delay);
             pasted
-        });
-        // Вернуть буфер даже при ошибке нажатия, пока в нём ещё наш текст.
-        // Ошибка возврата не отменяет уже выполненную вставку.
-        if let Some((plan, original)) = saved
-            && clip.read(C::TEXT).as_deref() == Some(data)
-            && let Err(err) = restore_clipboard(clip, &plan, &original)
+        })();
+        // Если за это время что-то снова скопировали, не трогаем новый буфер.
+        if let Some(saved) = saved
+            && published_text(clip, data)
+            && let Err(err) = saved.restore(clip)
         {
+            // Вставку уже нельзя отменить. Ошибка возврата не должна
+            // заставлять движок повторно заменять тот же текст.
             warn!("прежний буфер обмена не вернулся: {err:#}");
         }
         pasted
     }
 }
 
-fn restore_clipboard<C: Clipboard>(clip: &C, plan: &Restore, data: &[u8]) -> Result<()> {
-    match plan {
-        Restore::Clear => {
-            debug!("возвращаю пустой буфер обмена");
-            clip.clear()
-        }
-        Restore::Type(mime) => clip.copy(data, mime),
-    }
-}
-
-fn is_gnome() -> bool {
-    env::desktop().contains("gnome")
+fn published_text<C: Clipboard>(clip: &C, data: &[u8]) -> bool {
+    let own_types = || {
+        clip.types().is_some_and(|types| {
+            let formats: Vec<_> = data_types(&types).collect();
+            matches!(formats.as_slice(), [mime] if *mime == C::TEXT)
+                || (formats.contains(&C::TEXT) && clips_plain_aliases::<C>(&formats))
+        })
+    };
+    own_types() && clip.read(C::TEXT).as_deref() == Some(data) && own_types()
 }
 
 /// Подождать, пока буфер обмена действительно обновится: копирующая
@@ -432,45 +491,6 @@ mod tests {
     }
 
     #[test]
-    fn chooses_what_to_restore() {
-        // KeePassXC: пароль не возвращаем.
-        let secret = types(&[UTF8, "text/plain", "x-kde-passwordManagerHint"]);
-        assert_eq!(restore_plan(&secret, false), Restore::Clear);
-        // Файлы из Dolphin — как файлы, а не как текст с путями.
-        let dolphin = types(&[
-            "application/x-kde4-urilist",
-            "text/uri-list",
-            UTF8,
-            "text/plain",
-        ]);
-        assert_eq!(
-            restore_plan(&dolphin, false),
-            Restore::Type("text/uri-list".into())
-        );
-        let nautilus = types(&["x-special/gnome-copied-files", "text/uri-list", UTF8]);
-        assert_eq!(
-            restore_plan(&nautilus, true),
-            Restore::Type("x-special/gnome-copied-files".into())
-        );
-        // Ссылка из браузера — это текст.
-        let link = types(&["text/x-moz-url", "text/uri-list", "text/html", UTF8]);
-        assert_eq!(restore_plan(&link, false), Restore::Type(UTF8.into()));
-        // X11: служебные цели пропускаются.
-        let x11 = types(&["TIMESTAMP", "TARGETS", "MULTIPLE", "UTF8_STRING", "STRING"]);
-        assert_eq!(
-            restore_plan(&x11, false),
-            Restore::Type("UTF8_STRING".into())
-        );
-        let image = types(&["TARGETS", "image/bmp", "image/png"]);
-        assert_eq!(
-            restore_plan(&image, false),
-            Restore::Type("image/png".into())
-        );
-        assert_eq!(restore_plan(&types(&["TARGETS"]), false), Restore::Clear);
-        assert_eq!(restore_plan(&[], false), Restore::Clear);
-    }
-
-    #[test]
     fn plain_text_reads_text_and_confirmed_empty_clipboard() {
         let clip = FakeClipboard::new(Some(&["TARGETS", "UTF8_STRING"]), Some("оригинал"));
         assert_eq!(plain_text(&clip).as_deref(), Some("оригинал"));
@@ -651,13 +671,84 @@ mod tests {
     #[test]
     fn copy_result_requires_readable_clipboard() {
         let mut clip = FakeClipboard::new(Some(&[UTF8]), Some("original"));
-        copy_result(&clip, "готово").unwrap();
+        copy_result(&clip, "готово", true).unwrap();
         assert_eq!(clip.read(UTF8).unwrap(), "готово".as_bytes());
 
         clip.publish_writes = false;
-        let error = copy_result(&clip, "другой текст").unwrap_err();
+        let error = copy_result(&clip, "другой текст", true).unwrap_err();
         assert!(error.to_string().contains("не обновился вовремя"));
         assert_eq!(clip.read(UTF8).unwrap(), "готово".as_bytes());
+    }
+
+    #[test]
+    fn protected_rich_or_unreadable_clipboard_is_never_overwritten() {
+        for (mimes, text) in [
+            (Some(&[UTF8, "text/html", "text/rtf"][..]), Some("plain")),
+            (
+                Some(&[UTF8, "x-special/gnome-copied-files"][..]),
+                Some("files"),
+            ),
+            (Some(&[UTF8][..]), None),
+            (None, None),
+        ] {
+            let clip = FakeClipboard::new(mimes, text);
+            let mut keys = ShortcutKeys(PASTE_SHORTCUT, || {
+                panic!("вставлять нечего, весь исходный буфер нужно сохранить")
+            });
+            assert!(
+                paste()
+                    .run(&clip, "новое", &mut keys)
+                    .unwrap_err()
+                    .is::<ClipboardNotPreservable>()
+            );
+            assert!(copy_result(&clip, "новое", true).is_err());
+            assert_eq!(clip.types(), mimes.map(types));
+            assert!(clip.writes.borrow().is_empty());
+            assert_eq!(clip.clears.get(), 0);
+        }
+    }
+
+    #[test]
+    fn copy_selection_does_not_clobber_plain_plus_html_and_rtf() {
+        let formats = [UTF8, "text/html", "text/rtf"];
+        let clip = FakeClipboard::new(Some(&formats), Some("plain"));
+        let mut keys = ShortcutKeys(COPY_SHORTCUT, || {
+            panic!("не копировать поверх форматированного текста")
+        });
+        assert_eq!(
+            copy_selection(&clip, &mut keys, &COPY_SHORTCUT).unwrap(),
+            None
+        );
+        assert_eq!(clip.types(), Some(types(&formats)));
+        assert!(clip.writes.borrow().is_empty());
+    }
+
+    #[test]
+    fn explicit_no_restore_setting_still_allows_paste() {
+        let clip = FakeClipboard::new(Some(&[UTF8, "text/html", "text/rtf"]), Some("plain"));
+        let paste = Paste::new(&Config {
+            restore_clipboard: false,
+            paste_restore: Duration::ZERO,
+            ..Config::default()
+        });
+        let mut keys = ShortcutKeys(PASTE_SHORTCUT, || {
+            assert_eq!(clip.read(UTF8).as_deref(), Some(b"new".as_slice()));
+            Ok(())
+        });
+        paste.run(&clip, "new", &mut keys).unwrap();
+        assert_eq!(clip.writes.borrow().len(), 1);
+    }
+
+    #[test]
+    fn new_rich_clipboard_with_the_same_plain_text_is_not_rolled_back() {
+        let clip = FakeClipboard::new(Some(&[UTF8]), Some("before"));
+        let mut keys = ShortcutKeys(PASTE_SHORTCUT, || {
+            clip.contents.borrow_mut().types = Some(types(&[UTF8, "text/html", "text/rtf"]));
+            Ok(())
+        });
+        paste().run(&clip, "new", &mut keys).unwrap();
+        assert_eq!(clip.types(), Some(types(&[UTF8, "text/html", "text/rtf"])));
+        assert_eq!(clip.writes.borrow().len(), 1);
     }
 
     #[test]

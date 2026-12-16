@@ -40,7 +40,7 @@ use crate::keys::{Stroke, is_char, is_ctrl, is_modifier, is_nav, is_neutral, is_
 use buffer::Buffer;
 use taps::Taps;
 use terminal::TerminalTracking;
-use words::{SavedWord, Words};
+use words::{SavedWord, WordTarget, Words};
 
 /// Вставку длиннее нельзя «прокрутить» повторным ⇧⇧.
 pub(crate) const SEGMENT_MAX: usize = 200;
@@ -532,15 +532,18 @@ impl Engine {
             debug!("⇧⇧: исправлять нечего");
             return Ok(());
         }
-        let focus = (self.hooks.word_focus)();
+        let target = self.current_word_target();
         if !self.buf.is_empty() {
-            if self.words.focus() == focus.as_deref() {
-                return self.fix_word(focus.as_deref());
+            if let Some(target) = &target
+                && self.words.target() == Some(target)
+                && (!matches!(target, WordTarget::Shell(_)) || self.active_word_is_recent())
+            {
+                return self.fix_word(target.clone());
             }
             self.suspend_word();
-            self.reset("фокус сменился");
+            self.reset("фокус сменился или не подтверждён");
         }
-        if let Some(focus) = focus
+        if let Some(WordTarget::Editable(focus)) = target
             && let Some(word) = self.take_matching_word(&focus)
         {
             self.fix_saved_word(word)?;
@@ -548,7 +551,7 @@ impl Engine {
         Ok(())
     }
 
-    fn fix_word(&mut self, focus: Option<&str>) -> Result<()> {
+    fn fix_word(&mut self, focus: WordTarget) -> Result<()> {
         let undo = self.buf.is_segment();
         let start = match self.buf.fix_start(self.cfg.max_word_len) {
             Ok(start) => start,
@@ -572,24 +575,36 @@ impl Engine {
             );
             return Ok(());
         }
-        self.check_word_focus(focus)?;
-        let expected = focus.and_then(|_| self.active_word_text(start, source));
-        if let (Some(focus), Some(expected)) = (focus, &expected)
+        self.check_word_focus(&focus)?;
+        let expected = match &focus {
+            WordTarget::Editable(focus) => {
+                let Some(expected) = self.active_word_text(start, source) else {
+                    self.reset("неизвестен текст у курсора");
+                    return Ok(());
+                };
+                if !(self.hooks.word_suffix_matches)(focus, &expected) {
+                    self.reset("текст у курсора изменился");
+                    return Ok(());
+                }
+                Some(expected)
+            }
+            WordTarget::Shell(_) => None,
+        };
+        self.switch(target)?;
+        self.check_word_focus(&focus)?;
+        if let (WordTarget::Editable(focus), Some(expected)) = (&focus, &expected)
             && !(self.hooks.word_suffix_matches)(focus, expected)
         {
-            self.reset("текст у курсора изменился");
+            self.layout_dirty = true;
+            self.reset("текст у курсора изменился при переключении");
             return Ok(());
         }
-        self.switch(target)?;
-        self.check_word_focus(focus)?;
         self.terminal.clear_typed();
         self.keys.backspace(count)?;
-        self.check_word_focus(focus)?;
+        self.check_word_focus(&focus)?;
         self.keys.type_strokes(&self.buf.strokes()[start..])?;
         self.buf.retyped(start, target);
-        if let Some(focus) = focus {
-            self.resume_word(focus.to_owned());
-        }
+        self.resume_word(focus);
         self.switched_to(target);
         let kind = if undo {
             ActionKind::Undo
@@ -621,7 +636,8 @@ impl Engine {
         let Some(current) = self.backend.current()? else {
             return Ok(());
         };
-        self.check_word_focus(Some(&word.focus))?;
+        let focus = WordTarget::Editable(word.focus.clone());
+        self.check_word_focus(&focus)?;
         self.switch_from(Some(current), target)?;
         self.layout_dirty = true;
         if !word.is_fresh((self.hooks.clock)())
@@ -632,7 +648,7 @@ impl Engine {
         }
         let count = word.strokes.len();
         self.keys.backspace(count)?;
-        self.check_word_focus(Some(&word.focus))?;
+        self.check_word_focus(&focus)?;
         self.keys.type_strokes(&word.strokes)?;
         for stroke in word.strokes {
             self.buf.push(Stroke {
@@ -640,7 +656,7 @@ impl Engine {
                 ..stroke
             });
         }
-        self.resume_word(word.focus);
+        self.resume_word(focus);
         self.switched_to(Some(target));
         self.record(ActionKind::Word, count, Some(source), Some(target));
         info!(
@@ -651,10 +667,8 @@ impl Engine {
         Ok(())
     }
 
-    fn check_word_focus(&mut self, focus: Option<&str>) -> Result<()> {
-        if let Some(focus) = focus
-            && (self.hooks.word_focus)().as_deref() != Some(focus)
-        {
+    fn check_word_focus(&mut self, target: &WordTarget) -> Result<()> {
+        if self.current_word_target().as_ref() != Some(target) {
             self.layout_dirty = true;
             bail!("фокус сменился во время исправления слова");
         }
@@ -841,6 +855,7 @@ impl Engine {
         let caps = !self.keymap.caps_switches_group && (self.hooks.caps_on)();
         let plan = keymap::plan_strokes(text, from, to, caps, tgt);
         self.check_selection_focus()?;
+        let origin = self.current_word_target();
         // Наша вставка сама меняет PRIMARY и буфер обмена. Отсчёт — и до неё:
         // если она оборвётся ошибкой, второй установки ниже не будет.
         self.selection_ignore_until = (self.hooks.clock)() + SELF_CHANGE_GRACE;
@@ -865,23 +880,43 @@ impl Engine {
                     .selection
                     .as_mut()
                     .context("нечем вставить выделение")?;
-                selection.paste(&converted, self.keys.as_mut())?;
-                self.switch_from(current, tgt)?;
-                "вставка"
+                match selection.paste(&converted, self.keys.as_mut()) {
+                    Ok(()) => {
+                        self.switch_from(current, tgt)?;
+                        "вставка"
+                    }
+                    Err(err)
+                        if err.is::<crate::selection::ClipboardNotPreservable>()
+                            && plan.is_some() =>
+                    {
+                        selection.check_typing_fallback()?;
+                        let strokes = plan.as_ref().expect("план набора");
+                        info!("буфер не трогаю, заменяю выделение набором");
+                        self.switch_from(current, tgt)?;
+                        self.selection
+                            .as_ref()
+                            .expect("источник")
+                            .check_typing_fallback()?;
+                        self.keys.type_strokes(strokes)?;
+                        "набор"
+                    }
+                    Err(err) => return Err(err),
+                }
             }
         };
         // Вставка и набор бывают долгими (до нескольких секунд), а события
         // PRIMARY за это время движок разберёт только теперь: отсчёт заново.
         self.selection_ignore_until = (self.hooks.clock)() + SELF_CHANGE_GRACE;
-        match plan {
-            Some(strokes) if strokes.len() <= SEGMENT_MAX => {
-                // Повторный ⇧⇧ переведёт фрагмент в следующую раскладку: при
-                // двух раскладках — обратно, при трёх — по кругу.
+        match (plan, origin) {
+            (Some(strokes), Some(focus))
+                if strokes.len() <= SEGMENT_MAX
+                    && self.current_word_target().as_ref() == Some(&focus) =>
+            {
+                // Повторный ⇧⇧ переведёт фрагмент в следующую раскладку.
+                // Без подтверждённого поля не сохраняем нажатия: подтверждённый
+                // позднее фокус не должен принять их за своё непрерывное слово.
                 self.buf.set_segment(strokes);
-                self.words.clear_active();
-                if let Some(focus) = (self.hooks.word_focus)() {
-                    self.resume_word(focus);
-                }
+                self.resume_word(focus);
             }
             _ => self.reset("выделение заменено"),
         }

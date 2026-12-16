@@ -1,6 +1,6 @@
 //! Настройки: правка config.toml с сохранением комментариев.
 
-use eframe::egui::{self, Align, Layout, RichText, Slider, Ui};
+use eframe::egui::{self, Align, Layout, RichText, Slider, SliderClamping, Ui};
 use egui_phosphor::regular as icons;
 use shiftfix::config::{BackendKind, Config, SelectionMethod, Settings};
 
@@ -37,8 +37,16 @@ fn slider_row(
     hint: &str,
 ) {
     setting_row(ui, p, title, hint, |ui| {
-        ui.add(Slider::new(value, range).suffix(" мс").step_by(5.0));
+        ui.add(time_slider(value, range));
     });
+}
+
+/// Значение из TOML может быть между делениями или вне диапазона окна.
+fn time_slider(value: &mut u64, range: std::ops::RangeInclusive<u64>) -> Slider<'_> {
+    Slider::new(value, range)
+        .clamping(SliderClamping::Edits)
+        .suffix(" мс")
+        .step_by(5.0)
 }
 
 fn combo(ui: &mut Ui, id: &str, value: &mut String, options: &[(&str, &str)]) -> bool {
@@ -155,7 +163,11 @@ fn typing(ui: &mut Ui, p: &Palette, s: &mut Settings) {
             "Самое длинное слово",
             "Длиннее не исправляется — защита в играх, где «слово» — это WASD.",
             |ui| {
-                ui.add(Slider::new(&mut s.max_word_len, 10..=200).suffix(" симв."));
+                ui.add(
+                    Slider::new(&mut s.max_word_len, 10..=200)
+                        .clamping(SliderClamping::Edits)
+                        .suffix(" симв."),
+                );
             },
         );
     });
@@ -197,7 +209,7 @@ fn selection(ui: &mut Ui, p: &Palette, s: &mut Settings) {
                 p,
                 &mut s.restore_clipboard,
                 "Возвращать буфер обмена",
-                "После вставки прежнее содержимое буфера обмена возвращается.",
+                "Если прежние форматы нельзя вернуть, программа не трогает буфер. В некоторых полях она может исправить выделение набором.",
             );
         });
     });
@@ -363,6 +375,80 @@ fn layouts_text(draft: Option<String>, layouts: &[String]) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn opening_settings_then_saving_another_option_keeps_all_slider_values() {
+        let dir = crate::testutil::TempDir::new("settings-slider");
+        let path = dir.join("config.toml");
+        let original = "# настройки вручную\ndouble_tap_ms = 387\ntap_max_hold_ms = 93\nkey_delay_ms = 7\nswitch_delay_ms = 425\nmax_word_len = 5\n";
+        std::fs::write(&path, original).unwrap();
+        let mut edit = crate::edit::SettingsEdit::load(path.clone());
+        assert!(edit.error().is_none());
+        let palette = crate::theme::PALETTES[0].dark;
+        let ctx = egui::Context::default();
+        crate::theme::install_fonts(&ctx);
+        for _ in 0..2 {
+            ctx.run_ui(egui::RawInput::default(), |ui| {
+                double_shift(ui, &palette, &mut edit.current);
+                typing(ui, &palette, &mut edit.current);
+            })
+            .textures_delta
+            .clear();
+        }
+        assert!(!edit.dirty());
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), original);
+        edit.current.selection = false;
+        edit.save().unwrap();
+        assert!(!edit.dirty());
+        let saved = Settings::load(&path).unwrap();
+        assert!(!saved.selection);
+        assert_eq!(
+            (
+                saved.double_tap_ms,
+                saved.tap_max_hold_ms,
+                saved.key_delay_ms,
+                saved.switch_delay_ms,
+                saved.max_word_len
+            ),
+            (387, 93, 7, 425, 5)
+        );
+    }
+
+    #[test]
+    fn a_real_slider_click_edits_and_quantizes_the_value() {
+        let ctx = egui::Context::default();
+        let mut value = 425;
+        let mut track = egui::Rect::NOTHING;
+        let mut frame = |events| {
+            ctx.run_ui(
+                egui::RawInput {
+                    events,
+                    ..Default::default()
+                },
+                |ui| {
+                    track = ui
+                        .add(time_slider(&mut value, 0..=300).show_value(false))
+                        .rect;
+                },
+            )
+            .textures_delta
+            .clear();
+            (value, track)
+        };
+        let (unchanged, rect) = frame(Vec::new());
+        assert_eq!(unchanged, 425);
+        let pos = rect.center();
+        let press = |pressed| egui::Event::PointerButton {
+            pos,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: egui::Modifiers::NONE,
+        };
+        frame(vec![egui::Event::PointerMoved(pos), press(true)]);
+        let (changed, _) = frame(vec![press(false)]);
+        assert!((140..=160).contains(&changed), "{changed}");
+        assert_eq!(changed % 5, 0);
+    }
 
     #[test]
     fn layouts_field_keeps_trailing_comma() {
