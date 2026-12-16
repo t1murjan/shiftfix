@@ -2516,11 +2516,29 @@ dependencies = [
 
 [[package]]
 name = "shiftfix"
-version = "0.6.4"
+version = "0.6.5"
 dependencies = [
  "anyhow",
  "eframe",
  "egui-phosphor",
+ "evdev",
+ "libc",
+ "log",
+ "serde",
+ "serde_json",
+ "shiftfix-core",
+ "toml",
+ "winit",
+ "x11rb",
+ "zbus",
+]
+
+[[package]]
+name = "shiftfix-core"
+version = "0.0.0"
+dependencies = [
+ "anyhow",
+ "eframe",
  "evdev",
  "ksni",
  "libc",
@@ -2532,7 +2550,6 @@ dependencies = [
  "toml",
  "toml_edit",
  "wayland-client",
- "winit",
  "x11rb",
  "zbus",
 ]

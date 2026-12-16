@@ -1,0 +1,26 @@
+# Внутренняя библиотека не меняет версию вместе с исполняемыми файлами.
+[package]
+name = "shiftfix-core"
+publish = false
+edition = "2024"
+autobins = false
+
+[lib]
+path = "lib.rs"
+
+[dependencies]
+anyhow.workspace = true
+eframe.workspace = true
+evdev.workspace = true
+ksni.workspace = true
+libc.workspace = true
+libloading.workspace = true
+log.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+signal-hook.workspace = true
+toml.workspace = true
+toml_edit.workspace = true
+wayland-client.workspace = true
+x11rb.workspace = true
+zbus.workspace = true

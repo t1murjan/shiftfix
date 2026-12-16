@@ -15,6 +15,8 @@ use shiftfix::devices::Role;
 use shiftfix::ipc::{self, Request};
 use shiftfix::{logbuf, service};
 
+const VERSION: &str = env!("CARGO_PKG_VERSION");
+
 const USAGE: &str = "\
 shiftfix — двойной Shift исправляет раскладку последнего слова или выделенного текста
 
@@ -113,7 +115,7 @@ fn main() -> ExitCode {
             return ExitCode::SUCCESS;
         }
         Command::Version => {
-            println!("shiftfix {}", env!("CARGO_PKG_VERSION"));
+            println!("shiftfix {VERSION}");
             return ExitCode::SUCCESS;
         }
         Command::PrintConfig => {
@@ -143,7 +145,7 @@ fn main() -> ExitCode {
             return ExitCode::from(service::EXIT_SETUP);
         }
     };
-    match shiftfix::daemon::run(path, cfg) {
+    match shiftfix::daemon::run(path, cfg, VERSION) {
         Ok(()) => ExitCode::SUCCESS,
         Err(err) => {
             error!("{err:#}");

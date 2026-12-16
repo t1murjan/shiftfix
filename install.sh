@@ -372,6 +372,22 @@ find_target() {
     TARGET=${BASH_REMATCH[1]}
 }
 
+# По одному событию compiler-artifact на цель Cargo. Это счётчик целей,
+# не файлов .rs: внутри пересобираемой цели ещё работает инкрементальный rustc.
+note_build_cache() {
+    local fresh=0 rebuilt=0 line
+    while IFS= read -r line; do
+        [[ $line == *'"reason":"compiler-artifact"'* ]] || continue
+        case $line in
+        *'"fresh":true'*) ((fresh += 1)) ;;
+        *'"fresh":false'*) ((rebuilt += 1)) ;;
+        esac
+    done <<< "$1"
+    if ((fresh || rebuilt)); then
+        note "Cargo: из кэша $fresh, собрано $rebuilt (цели сборки)"
+    fi
+}
+
 # Сборка — до того, как что-то трогать: не удалась — установленное не тронуто.
 build() {
     step "Сборка (первый раз — несколько минут)"
@@ -396,7 +412,8 @@ build() {
             exit 1
         fi
     done
-    note "собрано: $NEW"
+    note_build_cache "$json"
+    note "версия сборки: $NEW"
 }
 
 # Доступ к /dev/uinput: правило udev, загрузка модуля, группа input —

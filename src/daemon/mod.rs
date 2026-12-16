@@ -71,6 +71,7 @@ pub(crate) fn lock_file(path: &Path) -> Result<File> {
 }
 
 struct Daemon {
+    version: &'static str,
     path: PathBuf,
     cfg: Config,
     engine: Engine,
@@ -86,7 +87,7 @@ struct Daemon {
     selection_watcher: Option<selection::Watcher>,
 }
 
-pub fn run(path: PathBuf, cfg: Config) -> Result<()> {
+pub fn run(path: PathBuf, cfg: Config, version: &'static str) -> Result<()> {
     let _lock = lock_file(&lock_path())?;
     let injector = Injector::new(cfg.key_delay)?;
     let (tx, rx) = mpsc::channel();
@@ -122,7 +123,7 @@ pub fn run(path: PathBuf, cfg: Config) -> Result<()> {
         },
     );
     tray::watch_theme(path.clone(), tx.clone());
-    let mut daemon = Daemon::new(path, cfg, engine, registry, tx, selection_active);
+    let mut daemon = Daemon::new(path, cfg, engine, registry, tx, selection_active, version);
     daemon.apply_side_effects();
     let layouts = daemon.engine.layout_info();
     info!(
@@ -189,8 +190,10 @@ impl Daemon {
         registry: Arc<Registry>,
         tx: Sender<Msg>,
         selection_active: Active,
+        version: &'static str,
     ) -> Daemon {
         Daemon {
+            version,
             path,
             cfg,
             engine,
@@ -291,7 +294,7 @@ impl Daemon {
             Err("выключено в настройках".into())
         };
         Status {
-            version: env!("CARGO_PKG_VERSION").into(),
+            version: self.version.into(),
             pid: std::process::id(),
             enabled: self.engine.enabled(),
             layouts,
@@ -446,7 +449,15 @@ mod tests {
                 word_suffix_matches: Box::new(|_, _| false),
             },
         );
-        Daemon::new(path, cfg, engine, registry, tx, Active::default())
+        Daemon::new(path, cfg, engine, registry, tx, Active::default(), "1.2.3")
+    }
+
+    #[test]
+    fn status_uses_the_running_binary_version() {
+        let dir = TempDir::new("daemon-version");
+        let mut d = daemon(dir.join("config.toml"));
+        let status = d.answer(Request::Status).status.expect("status");
+        assert_eq!(status.version, "1.2.3");
     }
 
     fn ask(d: &mut Daemon, req: Request) -> (bool, Response) {
