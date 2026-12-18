@@ -23,6 +23,10 @@ struct World {
     focus_changed: bool,
     locked_clipboard: bool,
     known_fallback_window: bool,
+    primary_window: Option<(u64, u32)>,
+    primary_revision: u64,
+    freeze_primary: bool,
+    clear_primary_on_switch: bool,
     word_focus: Option<String>,
     word_focus_queries: Cell<usize>,
     word_terminal: Option<TerminalInput>,
@@ -128,6 +132,13 @@ impl Keys for FakeKeys {
     }
     fn combo(&mut self, keys: &[KeyCode]) -> Result<()> {
         let mut w = self.0.borrow_mut();
+        if keys == [KeyCode::KEY_RIGHT]
+            && let Some((_, end)) = w.sel.take()
+        {
+            w.cursor = end;
+            w.log.push("collapse".into());
+            return Ok(());
+        }
         if keys == [KeyCode::KEY_END] {
             w.cursor = w.text.len();
             w.sel = None;
@@ -154,6 +165,10 @@ impl Keys for FakeKeys {
                         && w.terminal.is_some_and(|t| t.app == TerminalApp::OpenCode),
                 );
             w.sel = Some((w.cursor, end));
+            if w.primary_window.is_some() && !w.freeze_primary {
+                w.primary = Some(w.text[w.cursor..end].iter().collect());
+                w.primary_revision += 1;
+            }
             w.log.push(format!("select {times}"));
         } else if hold == [LS] && key == KeyCode::KEY_RIGHT {
             let start = w.cursor;
@@ -199,6 +214,10 @@ impl Backend for FakeBackend {
     fn set(&mut self, index: usize, _keys: &mut dyn Keys) -> Result<()> {
         let mut w = self.world()?;
         w.cur = index;
+        if w.clear_primary_on_switch {
+            w.primary = None;
+            w.sel = None;
+        }
         if w.lose_terminal_on_switch {
             w.terminal = None;
         }
@@ -220,6 +239,12 @@ impl Backend for FakeBackend {
 struct FakeSelection(Rc<RefCell<World>>, Rc<Cell<f64>>);
 
 impl Selection for FakeSelection {
+    fn primary_word_window(&self) -> Option<(u64, u32)> {
+        self.0.borrow().primary_window
+    }
+    fn primary_revision(&self) -> u64 {
+        self.0.borrow().primary_revision
+    }
     fn read_primary(&mut self) -> Option<String> {
         self.0.borrow().primary.clone()
     }
@@ -335,6 +360,10 @@ impl Rig {
             focus_changed: false,
             locked_clipboard: false,
             known_fallback_window: true,
+            primary_window: None,
+            primary_revision: 0,
+            freeze_primary: false,
+            clear_primary_on_switch: false,
             word_focus: None,
             word_focus_queries: Cell::new(0),
             word_terminal: Some(TerminalInput {
@@ -1838,6 +1867,82 @@ fn paused_engine_does_nothing() {
     r.type_text(" ntcn");
     r.shift2();
     assert_eq!(r.text(), "ghbdtn тест");
+}
+
+fn chat_editor() -> Rig {
+    let r = Rig::new();
+    r.w.borrow_mut().word_terminal = None;
+    r.w.borrow_mut().primary_window = Some((11, 42));
+    r
+}
+
+#[test]
+fn primary_word_round_trip_does_not_use_backspace_or_clipboard() {
+    let mut r = chat_editor();
+    r.type_text("old Ghbdtn ");
+    r.shift2();
+    r.assert_shows("old Привет ", 1);
+    r.eng.primary_changed(7);
+    r.shift2();
+    r.assert_shows("old Ghbdtn ", 0);
+    let w = r.w.borrow();
+    assert_eq!(w.clipboard, "OLD");
+    assert_eq!(w.log, ["select 7", "type 7", "select 7", "type 7"]);
+}
+
+#[test]
+fn primary_word_requires_new_matching_selection() {
+    for stale in [false, true] {
+        let mut r = chat_editor();
+        r.type_text("ghbdtn");
+        {
+            let mut w = r.w.borrow_mut();
+            w.set_text("KEEPZZ");
+            w.primary = Some("ghbdtn".into());
+            w.freeze_primary = stale;
+        }
+        r.shift2();
+        r.assert_shows("KEEPZZ", 0);
+        let w = r.w.borrow();
+        assert_eq!(w.sel, None);
+        assert_eq!(w.cursor, 6);
+        assert_eq!(w.log, ["select 6", "collapse"]);
+        assert!(r.eng.actions().is_empty());
+    }
+}
+
+#[test]
+fn primary_word_rechecks_after_switching_layout() {
+    let mut r = chat_editor();
+    r.type_text("ghbdtn");
+    r.w.borrow_mut().clear_primary_on_switch = true;
+    r.shift2();
+    assert_eq!(r.text(), "ghbdtn");
+    assert_eq!(r.w.borrow().log, ["select 6"]);
+    assert!(r.eng.actions().is_empty());
+}
+
+#[test]
+fn primary_word_requires_recent_continuous_input_in_same_window() {
+    for change in ["window", "pid", "gone", "click", "stale", "switch"] {
+        let mut r = chat_editor();
+        r.type_text("ghbdtn");
+        match change {
+            "window" => r.w.borrow_mut().primary_window = Some((22, 42)),
+            "pid" => r.w.borrow_mut().primary_window = Some((11, 23)),
+            "gone" => r.w.borrow_mut().primary_window = None,
+            "click" => r.click(),
+            "stale" => r.clock.set(r.clock.get() + 31.0),
+            "switch" => r.w.borrow_mut().lose_word_focus_on_switch = true,
+            _ => unreachable!(),
+        }
+        r.shift2();
+        assert_eq!(r.text(), "ghbdtn");
+        assert!(r.eng.actions().is_empty());
+        if change != "switch" {
+            assert_eq!(r.emitted(), 0, "{change}");
+        }
+    }
 }
 
 #[test]

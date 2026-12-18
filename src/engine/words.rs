@@ -20,6 +20,8 @@ struct ActiveWord {
 pub(super) enum WordTarget {
     Editable(String),
     Shell(TerminalInput),
+    /// Только непрерывный набор. Окно разрешает сверить PRIMARY, но не Backspace.
+    Primary((u64, u32)),
 }
 
 pub(super) struct SavedWord {
@@ -47,7 +49,7 @@ impl Words {
     pub(super) fn focus(&self) -> Option<&str> {
         match self.target()? {
             WordTarget::Editable(focus) => Some(focus),
-            WordTarget::Shell(_) => None,
+            WordTarget::Shell(_) | WordTarget::Primary(_) => None,
         }
     }
 
@@ -93,6 +95,14 @@ impl Engine {
             Some(WordTarget::Shell(input)) => {
                 current.is_some() || (self.hooks.word_terminal)() != Some(*input)
             }
+            Some(WordTarget::Primary(id)) => {
+                current.is_some()
+                    || self
+                        .selection
+                        .as_ref()
+                        .and_then(|s| s.primary_word_window())
+                        != Some(*id)
+            }
             _ => self.words.focus() != current.as_deref(),
         };
         if changed {
@@ -109,13 +119,14 @@ impl Engine {
             if let Some(focus) = &focus {
                 self.words.remove(focus);
             }
-            let caps = focus.is_some() && self.word_caps_on();
-            let can_save = focus.is_some() && !caps;
-            let target = focus.map(WordTarget::Editable).or_else(|| {
-                (self.hooks.word_terminal)()
-                    .filter(|input| input.app == TerminalApp::Shell)
-                    .map(WordTarget::Shell)
-            });
+            let target = focus
+                .map(WordTarget::Editable)
+                .or_else(|| self.fallback_target());
+            let caps = matches!(
+                target,
+                Some(WordTarget::Editable(_) | WordTarget::Primary(_))
+            ) && self.word_caps_on();
+            let can_save = matches!(target, Some(WordTarget::Editable(_))) && !caps;
             self.words.active = Some(ActiveWord {
                 target,
                 typed_at: now,
@@ -240,11 +251,56 @@ impl Engine {
     pub(super) fn current_word_target(&self) -> Option<WordTarget> {
         (self.hooks.word_focus)()
             .map(WordTarget::Editable)
-            .or_else(|| {
-                (self.hooks.word_terminal)()
-                    .filter(|input| input.app == TerminalApp::Shell)
-                    .map(WordTarget::Shell)
-            })
+            .or_else(|| self.fallback_target())
+    }
+
+    fn fallback_target(&self) -> Option<WordTarget> {
+        if let Some(input) = (self.hooks.word_terminal)() {
+            return (input.app == TerminalApp::Shell).then_some(WordTarget::Shell(input));
+        }
+        self.selection
+            .as_ref()?
+            .primary_word_window()
+            .map(WordTarget::Primary)
+    }
+
+    /// Без AT-SPI запрашиваем подтверждение у самого редактора. Старое
+    /// содержимое PRIMARY без нового события не даёт права на замену.
+    pub(super) fn select_primary_word(
+        &mut self,
+        focus: &WordTarget,
+        start: usize,
+        source: Option<usize>,
+        target: Option<usize>,
+    ) -> Result<Option<String>> {
+        let strokes = &self.buf.strokes()[start..];
+        if source.is_none() || !target.is_some_and(|i| self.can_retype_word(i, strokes)) {
+            return Ok(None);
+        }
+        let Some(expected) = self.active_word_texts(start, source).pop() else {
+            return Ok(None);
+        };
+        let count = strokes.len();
+        let selection = self.selection.as_ref().context("нет источника PRIMARY")?;
+        let revision = selection.primary_revision();
+        self.selection_ignore_until = (self.hooks.clock)() + SELF_CHANGE_GRACE;
+        self.keys
+            .chord(&[KeyCode::KEY_LEFTSHIFT], KeyCode::KEY_LEFT, count)?;
+        let selection = self.selection.as_mut().context("нет источника PRIMARY")?;
+        // Chromium публикует промежуточные выделения и может отстать от uinput.
+        for _ in 0..8 {
+            thread::sleep(Duration::from_millis(12));
+            if selection.primary_revision() != revision
+                && selection.read_primary().as_deref() == Some(&expected)
+            {
+                self.check_word_focus(focus)?;
+                return Ok(Some(expected));
+            }
+        }
+        self.check_word_focus(focus)?;
+        self.keys.combo(&[KeyCode::KEY_RIGHT])?;
+        info!("⇧⇧: редактор не подтвердил последнее слово через PRIMARY");
+        Ok(None)
     }
 
     pub(super) fn active_word_is_recent(&self) -> bool {

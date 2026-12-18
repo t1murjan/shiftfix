@@ -152,6 +152,23 @@ impl ActiveWindow {
     }
 }
 
+pub(super) fn primary_word_window() -> Option<(u64, u32)> {
+    if !env::hyprland_running() {
+        return None;
+    }
+    let window = hyprland_active_window("hyprctl")?;
+    let (address, pid) = chatgpt_window(&window)?;
+    let exe = std::fs::read_link(format!("/proc/{pid}/exe")).ok()?;
+    (exe == std::path::Path::new("/usr/lib/chatgpt/ChatGPT")).then_some((address, pid))
+}
+
+fn chatgpt_window(window: &Value) -> Option<(u64, u32)> {
+    if window["class"] != "chatgpt" || window["initialClass"] != "chatgpt" {
+        return None;
+    }
+    Some((hyprland_address(window)?, window_pid(window)?))
+}
+
 fn hyprland_active_window(hyprctl: &str) -> Option<Value> {
     ipc_json(hyprctl, &["-j", "activewindow"])
 }
@@ -274,6 +291,23 @@ mod tests {
 
     use super::*;
     use crate::testutil::fake_command;
+
+    #[test]
+    fn primary_probe_requires_exact_chatgpt_identity() {
+        let window =
+            json!({"address":"0xff", "pid": 42, "class":"chatgpt", "initialClass":"chatgpt"});
+        assert_eq!(chatgpt_window(&window), Some((255, 42)));
+        for (key, value) in [
+            ("address", json!("0x0")),
+            ("pid", json!(0)),
+            ("class", json!("chatgpt-browser")),
+            ("initialClass", json!("foot")),
+        ] {
+            let mut other = window.clone();
+            other[key] = value;
+            assert_eq!(chatgpt_window(&other), None);
+        }
+    }
 
     #[test]
     fn sway_reads_focused_view_and_detects_focus_changes() {

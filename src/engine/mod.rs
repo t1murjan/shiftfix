@@ -536,7 +536,7 @@ impl Engine {
         if !self.buf.is_empty() {
             if let Some(target) = &target
                 && self.words.target() == Some(target)
-                && (!matches!(target, WordTarget::Shell(_)) || self.active_word_is_recent())
+                && (matches!(target, WordTarget::Editable(_)) || self.active_word_is_recent())
             {
                 return self.fix_word(target.clone());
             }
@@ -592,6 +592,17 @@ impl Engine {
                 Some(expected)
             }
             WordTarget::Shell(_) => None,
+            WordTarget::Primary(_) => {
+                if undo {
+                    self.reset("нет подтверждения поля вставленного фрагмента");
+                    return Ok(());
+                }
+                let Some(text) = self.select_primary_word(&focus, start, source, target)? else {
+                    self.reset("нет подтверждения слова через PRIMARY");
+                    return Ok(());
+                };
+                Some(text)
+            }
         };
         self.switch(target)?;
         self.check_word_focus(&focus)?;
@@ -603,9 +614,21 @@ impl Engine {
             return Ok(());
         }
         self.terminal.clear_typed();
-        self.keys.backspace(count)?;
+        if matches!(focus, WordTarget::Primary(_)) {
+            let text = self.selection.as_mut().and_then(|s| s.read_primary());
+            if text != expected {
+                self.layout_dirty = true;
+                self.reset("выделение изменилось при переключении");
+                return Ok(());
+            }
+        } else {
+            self.keys.backspace(count)?;
+        }
         self.check_word_focus(&focus)?;
         self.keys.type_strokes(&self.buf.strokes()[start..])?;
+        if matches!(focus, WordTarget::Primary(_)) {
+            self.selection_ignore_until = (self.hooks.clock)() + SELF_CHANGE_GRACE;
+        }
         self.buf.retyped(start, target);
         self.resume_word(focus);
         self.switched_to(target);
@@ -912,7 +935,8 @@ impl Engine {
         self.selection_ignore_until = (self.hooks.clock)() + SELF_CHANGE_GRACE;
         match (plan, origin) {
             (Some(strokes), Some(focus))
-                if strokes.len() <= SEGMENT_MAX
+                if !matches!(focus, WordTarget::Primary(_))
+                    && strokes.len() <= SEGMENT_MAX
                     && self.current_word_target().as_ref() == Some(&focus) =>
             {
                 // Повторный ⇧⇧ переведёт фрагмент в следующую раскладку.

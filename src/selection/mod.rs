@@ -25,7 +25,7 @@ pub(crate) use accessibility::unique_occurrence;
 
 use std::hash::{DefaultHasher, Hash, Hasher};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -59,15 +59,18 @@ enum Source {
 
 /// Какой источник выделения сейчас работает (его выставляет поток слежения).
 #[derive(Clone, Default)]
-pub(crate) struct Active(Arc<AtomicU8>);
+pub(crate) struct Active {
+    source: Arc<AtomicU8>,
+    primary_revision: Arc<AtomicU64>,
+}
 
 impl Active {
     fn set(&self, source: Source) {
-        self.0.store(source as u8, Ordering::Relaxed);
+        self.source.store(source as u8, Ordering::Relaxed);
     }
 
     fn get(&self) -> Source {
-        match self.0.load(Ordering::Relaxed) {
+        match self.source.load(Ordering::Relaxed) {
             1 => Source::Wayland,
             2 => Source::X11,
             _ => Source::None,
@@ -172,6 +175,17 @@ pub(crate) fn focused_terminal_input() -> Option<TerminalInput> {
 }
 
 impl Selection for AutoSelection {
+    fn primary_word_window(&self) -> Option<(u64, u32)> {
+        if self.active.get() != Source::Wayland {
+            return None;
+        }
+        compat::primary_word_window()
+    }
+
+    fn primary_revision(&self) -> u64 {
+        self.active.primary_revision.load(Ordering::Relaxed)
+    }
+
     fn terminal_input(&self) -> Option<TerminalInput> {
         focused_terminal_input()
     }
@@ -405,7 +419,16 @@ fn run(send: &dyn Fn(Event) -> bool, active: &Active, stop: &AtomicBool) {
             }
             Choice::Wayland => {
                 active.set(Source::Wayland);
-                wayland::watch(send, stop, "wl-paste")
+                wayland::watch(
+                    &|event| {
+                        if matches!(event, Event::Primary(n) if n > 0) {
+                            active.primary_revision.fetch_add(1, Ordering::Relaxed);
+                        }
+                        send(event)
+                    },
+                    stop,
+                    "wl-paste",
+                )
             }
             Choice::X11 => {
                 active.set(Source::X11);
