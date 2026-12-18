@@ -326,11 +326,10 @@ impl App {
                 bottom: 8,
             }))
             .show(ui, |ui| self.title_bar(ui, &p));
-        // Несохранённые настройки пропадут, когда окно закроется, поэтому
-        // «Сохранить» всегда на виду, а не в конце длинной вкладки.
-        let mut save_bar_height = 0.0;
-        if self.page == Page::Settings {
-            let save_bar = egui::Panel::bottom("save")
+        // Основные действия остаются на виду при прокрутке содержимого.
+        let mut footer_height = 0.0;
+        if matches!(self.page, Page::Settings | Page::Home) {
+            let footer = egui::Panel::bottom("footer")
                 .resizable(false)
                 .show_separator_line(true)
                 .frame(
@@ -338,8 +337,14 @@ impl App {
                         .fill(p.bg)
                         .inner_margin(Margin::symmetric(16, 10)),
                 )
-                .show(ui, |ui| pages::settings::save_bar(self, ui, &p));
-            save_bar_height = save_bar.response.rect.height();
+                .show(ui, |ui| {
+                    if self.page == Page::Settings {
+                        pages::settings::save_bar(self, ui, &p);
+                    } else {
+                        pages::report::button(ui, &p, self.status());
+                    }
+                });
+            footer_height = footer.response.rect.height();
         }
         egui::CentralPanel::default()
             .frame(Frame::NONE.fill(p.bg))
@@ -371,8 +376,8 @@ impl App {
             Stroke::new(1.0, p.card_border),
             StrokeKind::Inside,
         );
-        // Сообщения — над кнопками «Настроек», а не поверх них.
-        self.toasts.show(&ctx, &p, save_bar_height);
+        // Сообщения — над кнопками нижней панели.
+        self.toasts.show(&ctx, &p, footer_height);
     }
 
     /// Окно закрывается: недописанную тему — в файл.

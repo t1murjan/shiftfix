@@ -42,6 +42,7 @@ log.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 toml.workspace = true
+url = "2"
 winit.workspace = true
 x11rb.workspace = true
 zbus.workspace = true

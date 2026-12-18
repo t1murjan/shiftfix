@@ -2528,6 +2528,7 @@ dependencies = [
  "serde_json",
  "shiftfix-core",
  "toml",
+ "url",
  "winit",
  "x11rb",
  "zbus",
