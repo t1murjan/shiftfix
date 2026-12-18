@@ -47,7 +47,9 @@ const READ_ONLY: u64 = 1 << 43;
 
 const ROLE_INVALID: u32 = 0;
 const ROLE_DIALOG: u32 = 16;
+const ROLE_FILLER: u32 = 20;
 const ROLE_FRAME: u32 = 23;
+const ROLE_LIST: u32 = 31;
 const ROLE_PASSWORD_TEXT: u32 = 40;
 const ROLE_UNKNOWN: u32 = 67;
 const ROLE_WINDOW: u32 = 69;
@@ -514,33 +516,44 @@ impl Probe<'_> {
         if !self.editable(object)? {
             return None;
         }
-        let mut parent = object.clone();
+        let window = self.window(object)?;
+        if !self.active(&window)? {
+            return None;
+        }
+        Some(Field {
+            object: object.clone(),
+            key: format!(
+                "{}|{}|{}|{}",
+                self.conn.server_guid(),
+                object.0,
+                window.1,
+                object.1,
+            ),
+            window,
+        })
+    }
+
+    fn window(&self, object: &Object) -> Option<Object> {
+        let mut current = object.clone();
+        let mut filler = false;
         for _ in 0..MAX_PARENTS {
-            let (name, path) = self.property(&parent, ACCESSIBLE, "Parent")?;
-            parent = Object(name, path);
-            if parent.0 != object.0 || parent.1.as_str() == ROOT {
+            let (name, path) = self.property(&current, ACCESSIBLE, "Parent")?;
+            let parent = Object(name, path);
+            if parent.0 != object.0 {
                 return None;
             }
-            match self.role(&parent)? {
-                ROLE_PASSWORD_TEXT => return None,
-                ROLE_DIALOG | ROLE_FRAME | ROLE_WINDOW => {
-                    if !self.active(&parent)? {
-                        return None;
-                    }
-                    return Some(Field {
-                        object: object.clone(),
-                        key: format!(
-                            "{}|{}|{}|{}",
-                            self.conn.server_guid(),
-                            object.0,
-                            parent.1,
-                            object.1,
-                        ),
-                        window: parent,
-                    });
-                }
-                _ => {}
+            // Qt (в том числе Telegram Desktop) даёт роль Filler и главному
+            // QWidget, и вложенным контейнерам. Окном считаем только прямого
+            // потомка корня приложения. Активность проверяется в field().
+            if parent.1.as_str() == ROOT {
+                return filler.then_some(current);
             }
+            filler = match self.role(&parent)? {
+                ROLE_PASSWORD_TEXT => return None,
+                ROLE_DIALOG | ROLE_FRAME | ROLE_WINDOW => return Some(parent),
+                role => role == ROLE_FILLER,
+            };
+            current = parent;
         }
         None
     }
@@ -569,10 +582,24 @@ impl Probe<'_> {
             }
         }
 
-        let mut pending = self.children(&window?)?;
+        let window = window?;
+        let qt_container = self.role(&window)? == ROLE_FILLER;
+        let mut pending = self.children(&window)?;
         budget = budget.checked_sub(pending.len())?;
+        let mut lists = Vec::new();
         let mut focused = None;
-        while let Some(node) = pending.pop() {
+        loop {
+            let Some(node) = pending.pop() else {
+                // В Telegram сотни строк списка исчерпывают лимит до поля
+                // сообщения. Раскрываем списки в последнюю очередь и только
+                // если снаружи нет фокуса. Лимиты и проверка поля те же.
+                if focused.is_some() || lists.is_empty() {
+                    return focused;
+                }
+                pending = self.children(&lists.pop()?)?;
+                budget = budget.checked_sub(pending.len())?;
+                continue;
+            };
             let state = self.state(&node)?;
             if state & (DEFUNCT | STALE) != 0 {
                 return None;
@@ -581,12 +608,15 @@ impl Probe<'_> {
                 return None;
             }
             if state & SHOWING != 0 && state & FOCUSED == 0 {
+                if qt_container && state & EDITABLE == 0 && self.role(&node)? == ROLE_LIST {
+                    lists.push(node);
+                    continue;
+                }
                 let children = self.children(&node)?;
                 budget = budget.checked_sub(children.len())?;
                 pending.extend(children);
             }
         }
-        focused
     }
 
     fn caret(&self, object: &Object) -> Option<i32> {
@@ -666,6 +696,118 @@ pub(crate) fn unique_occurrence(text: &str, expected: &str, wanted_start: usize)
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // Как в Telegram Desktop: и окно, и промежуточный контейнер имеют
+    // роль Filler. Большой список встречается раньше поля при обходе.
+    struct Node {
+        owner: String,
+        parent: &'static str,
+        role: u32,
+        state: u64,
+        children: Vec<&'static str>,
+    }
+
+    #[zbus::interface(name = "org.a11y.atspi.Accessible")]
+    impl Node {
+        #[zbus(property)]
+        fn parent(&self) -> (String, OwnedObjectPath) {
+            (self.owner.clone(), self.parent.try_into().unwrap())
+        }
+
+        fn get_role(&self) -> u32 {
+            self.role
+        }
+
+        fn get_state(&self) -> Vec<u32> {
+            vec![self.state as u32, (self.state >> 32) as u32]
+        }
+
+        fn get_children(&self) -> Vec<(String, OwnedObjectPath)> {
+            self.children
+                .iter()
+                .map(|&path| (self.owner.clone(), path.try_into().unwrap()))
+                .collect()
+        }
+    }
+
+    #[test]
+    fn qt_window_with_nested_fillers_and_long_list() {
+        use crate::testutil::{TestBus, skip};
+        let Some(bus) = TestBus::start() else {
+            return skip("нет dbus-daemon");
+        };
+        let connect = || {
+            Builder::address(bus.address.as_str())
+                .unwrap()
+                .build()
+                .unwrap()
+        };
+        let server = connect();
+        server.request_name(REGISTRY).unwrap();
+        let owner = server.unique_name().unwrap();
+        let edit = FOCUSED | EDITABLE | ENABLED | SENSITIVE | SHOWING;
+        let active = ACTIVE | SHOWING;
+        let text = 61;
+        for (path, parent, role, state, children) in [
+            (ROOT, ROOT, 75, SHOWING, vec!["/app"]),
+            ("/app", ROOT, 75, SHOWING, vec!["/window"]),
+            (
+                "/window",
+                ROOT,
+                ROLE_FILLER,
+                active,
+                vec!["/panel", "/list"],
+            ),
+            (
+                "/list",
+                "/window",
+                ROLE_LIST,
+                SHOWING,
+                vec!["/item"; MAX_NODES + 1],
+            ),
+            ("/panel", "/window", ROLE_FILLER, SHOWING, vec!["/input"]),
+            ("/input", "/panel", text, edit, vec![]),
+            ("/inactive", ROOT, ROLE_FILLER, SHOWING, vec![]),
+            ("/nested", "/inactive", ROLE_FILLER, active, vec![]),
+            ("/hidden", "/nested", text, edit, vec![]),
+            ("/password", "/panel", ROLE_PASSWORD_TEXT, edit, vec![]),
+            ("/readonly", "/panel", text, edit | READ_ONLY, vec![]),
+            ("/other", ROOT, ROLE_UNKNOWN, active, vec![]),
+            ("/unknown", "/other", text, edit, vec![]),
+            ("/frame", ROOT, ROLE_FRAME, active, vec![]),
+            ("/standard", "/frame", text, edit, vec![]),
+        ] {
+            server
+                .object_server()
+                .at(
+                    path,
+                    Node {
+                        owner: owner.to_string(),
+                        parent,
+                        role,
+                        state,
+                        children,
+                    },
+                )
+                .unwrap();
+        }
+        let conn = connect();
+        let probe = Probe {
+            conn: &conn,
+            deadline: Instant::now() + Duration::from_secs(2),
+        };
+        let object = |path: &str| Object(owner.clone(), path.try_into().unwrap());
+        let input = probe.scan().unwrap();
+        assert_eq!(input, object("/input"));
+        assert_eq!(probe.field(&input).unwrap().window, object("/window"));
+        assert_eq!(
+            probe.field(&object("/standard")).unwrap().window,
+            object("/frame")
+        );
+        for path in ["/hidden", "/password", "/readonly", "/unknown"] {
+            assert!(probe.field(&object(path)).is_none(), "{path}");
+        }
+    }
 
     #[test]
     fn only_a_recent_observed_focus_event_can_delay_a_probe() {
